@@ -140,7 +140,7 @@
   }
 
   function stripExtension(name) {
-    return name.replace(/\.[^.]+$/, "") || "clearmark-export";
+    return name.replace(/\.[^.]+$/, "") || "clearwatermark-export";
   }
 
   function populateFormatSelect(mediaType) {
