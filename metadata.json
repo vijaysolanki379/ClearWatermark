@@ -1,0 +1,6 @@
+{
+  "name": "ClearMark — Reverse-Alpha Watermark Remover",
+  "description": "100% client-side visible watermark remover using mathematical reverse-alpha unblending for images and WebCodecs video processing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
