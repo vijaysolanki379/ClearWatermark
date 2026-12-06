@@ -178,12 +178,15 @@
         };
 
         let cachedVideoGeo = options.lockedGeometry || null;
-        let framesSinceScan = 0;
+        let framesSinceScan = 99;
 
         const processWorkFrame = () => {
           ctx.drawImage(hiddenVideo, 0, 0, w, h);
           const isAuto = (options.preset || "auto") === "auto";
-          const allowRedetect = !options.isManualLock && framesSinceScan >= 4;
+          // Always allow instant re-detection if a locked watermark just moved/cut;
+          // when on clean frames with no lock, throttle full wide scans to every 3rd frame.
+          const hasLock = Boolean(cachedVideoGeo);
+          const allowRedetect = !options.isManualLock && (hasLock || framesSinceScan >= 3);
 
           const frameOpts = {
             ...options,
@@ -198,7 +201,7 @@
           const res = window.WatermarkEngine.removeWatermarkFromContext(ctx, w, h, frameOpts);
 
           if (isAuto && !options.isManualLock) {
-            if (res && res.detected && (res.zncc || 0) >= 0.65) {
+            if (res && res.detected && (res.zncc || 0) >= 0.52) {
               cachedVideoGeo = {
                 x: res.x,
                 y: res.y,
@@ -255,8 +258,7 @@
         const beginRecording = () => {
           if (aborted) return;
           if (hiddenVideo.readyState >= 2) {
-            ctx.drawImage(hiddenVideo, 0, 0, w, h);
-            window.WatermarkEngine.removeWatermarkFromContext(ctx, w, h, options);
+            processWorkFrame();
           }
           activeRecorder.start(200);
           hiddenVideo

@@ -306,7 +306,8 @@
 
     const isAuto = state.options.preset === "auto";
     state.videoFrameCounter++;
-    const allowRedetect = forceRedetect || state.videoFrameCounter % 4 === 0;
+    const hasLock = Boolean(state.videoDetectedGeo);
+    const allowRedetect = forceRedetect || hasLock || state.videoFrameCounter % 3 === 0;
 
     const frameOpts = {
       ...state.options,
@@ -329,7 +330,7 @@
     );
     if (geo) {
       if (geo.detected) {
-        if (isAuto && !state.manualPickedGeo && (geo.zncc || 0) >= 0.65) {
+        if (isAuto && !state.manualPickedGeo && (geo.zncc || 0) >= 0.52) {
           state.videoDetectedGeo = {
             x: geo.x,
             y: geo.y,

@@ -5,13 +5,14 @@
  *
  * Pipeline:
  *   1. Canonical check (standard 96x96 @ 64px & 48x48 @ 32px Gemini placements)
- *   2. Wide bottom-right multi-scale ZNCC template scan (finds sparkles at ANY
- *      corner margin up to 30% of image size, any scale, and any opacity)
- *   3. Full-resolution 1px position + size refinement
- *   4. Per-channel adaptive opacity calibration bounded by physical C >= alpha * W
- *      (eliminates dark shadow artifacts on low-opacity / fade-in video frames)
+ *   2. Wide bottom-right multi-scale 2D Gradient-Normal NCC scan (immune to glowing
+ *      rings, lighting gradients, high-contrast backgrounds, and variable opacity)
+ *   3. Top-K spatially distinct peak refinement at native 1px resolution
+ *   4. Matched cross-edge pair per-channel opacity calibration bounded by physical
+ *      C >= alpha * W (recovers exact opacity even across neon/textured backgrounds,
+ *      and eliminates dark shadows on clean or fade-in video frames)
  *   5. Exact reverse-alpha unblending: I = (C - alpha * W) / (1 - alpha)
- *   6. 1-2px anti-aliased boundary fringe cleanup for JPEG / H.264 / VP9 ringing
+ *   6. 2px anti-aliased boundary fringe cleanup for JPEG / H.264 / VP9 ringing
  */
 (function () {
   "use strict";
@@ -32,7 +33,8 @@
   };
 
   const scaledMaskMemo = new Map();
-  const templateMemo = new Map();
+  const gradTemplateMemo = new Map();
+  const edgePairsMemo = new Map();
 
   /**
    * Procedural fallback matching the exact measured Gemini 4-pointed sparkle curve
@@ -132,6 +134,12 @@
     };
   }
 
+  function clearDerivedCaches() {
+    scaledMaskMemo.clear();
+    gradTemplateMemo.clear();
+    edgePairsMemo.clear();
+  }
+
   function loadMaskAsset(size) {
     if (maskCache[size]) return Promise.resolve(maskCache[size]);
     return new Promise((resolve) => {
@@ -141,8 +149,7 @@
         try {
           const parsed = extractAlphaMapFromImage(img);
           maskCache[size] = parsed;
-          scaledMaskMemo.clear();
-          templateMemo.clear();
+          clearDerivedCaches();
           resolve(parsed);
         } catch {
           const fallback = buildProceduralMask(size);
@@ -173,6 +180,7 @@
           const parsed = extractAlphaMapFromImage(img);
           parsed.name = file.name;
           maskCache.custom = parsed;
+          edgePairsMemo.clear();
           URL.revokeObjectURL(url);
           resolve(parsed);
         } catch (err) {
@@ -244,67 +252,171 @@
   }
 
   /**
-   * Build a zero-mean, unit-norm sparse template for fast ZNCC matching.
+   * Build grayscale Float32Array from RGBA buffer.
    */
-  function getZNCCTemplate(size, stride) {
-    const key = `${size}_${stride}`;
-    if (templateMemo.has(key)) return templateMemo.get(key);
+  function rgbaToGray(data, w, h) {
+    const gray = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      const p = i * 4;
+      gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    }
+    return gray;
+  }
+
+  /**
+   * Compute central-difference 2D gradient fields (gx, gy) on a grayscale image.
+   */
+  function computeGradFields(gray, w, h) {
+    const gx = new Float32Array(w * h);
+    const gy = new Float32Array(w * h);
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const idx = row + x;
+        gx[idx] = (gray[idx + 1] - gray[idx - 1]) * 0.5;
+        gy[idx] = (gray[idx + w] - gray[idx - w]) * 0.5;
+      }
+    }
+    return { gx, gy, w, h };
+  }
+
+  /**
+   * Build a unit-norm 2D Gradient-Normal perimeter template for a square sparkle mask.
+   * Only active silhouette pixels are stored (~20x sparser than full-box ZNCC and
+   * completely invariant to smooth glowing rings, gradients, and variable opacity).
+   */
+  function getGradTemplate(size) {
+    if (gradTemplateMemo.has(size)) return gradTemplateMemo.get(size);
 
     const mask = getResizedSquareMask(size);
-    const pts = [];
-    let mean = 0;
+    const a = mask.alphaMap;
+    const peak = mask.peak || BASE_MASK_PEAK;
+    const magSqThresh = peak * peak * 0.006;
 
-    for (let y = 0; y < size; y += stride) {
-      for (let x = 0; x < size; x += stride) {
-        const v = mask.alphaMap[y * size + x];
-        pts.push(x, y, v);
-        mean += v;
+    const pts = [];
+    let norm2 = 0;
+
+    for (let y = 1; y < size - 1; y++) {
+      const row = y * size;
+      for (let x = 1; x < size - 1; x++) {
+        const idx = row + x;
+        const mgx = (a[idx + 1] - a[idx - 1]) * 0.5;
+        const mgy = (a[idx + size] - a[idx - size]) * 0.5;
+        const m2 = mgx * mgx + mgy * mgy;
+        if (m2 >= magSqThresh) {
+          pts.push(x, y, mgx, mgy);
+          norm2 += m2;
+        }
       }
     }
 
-    const n = pts.length / 3;
-    mean /= n;
-    let norm2 = 0;
-    for (let i = 2; i < pts.length; i += 3) {
-      pts[i] -= mean;
-      norm2 += pts[i] * pts[i];
-    }
     const norm = Math.sqrt(norm2) || 1;
-    for (let i = 2; i < pts.length; i += 3) {
-      pts[i] /= norm;
+    for (let i = 0; i < pts.length; i += 4) {
+      pts[i + 2] /= norm;
+      pts[i + 3] /= norm;
     }
 
-    const tmpl = { size, n, pts: new Float32Array(pts) };
-    if (templateMemo.size > 200) templateMemo.clear();
-    templateMemo.set(key, tmpl);
+    const tmpl = {
+      size,
+      n: pts.length / 4,
+      pts: new Float32Array(pts),
+    };
+
+    if (gradTemplateMemo.size > 200) gradTemplateMemo.clear();
+    gradTemplateMemo.set(size, tmpl);
     return tmpl;
   }
 
   /**
-   * Evaluate Zero-Mean Normalized Cross-Correlation (ZNCC) in [-1, 1].
-   * Invariant to background brightness AND watermark opacity!
+   * Evaluate 2D Gradient-Normal Normalized Cross-Correlation in [-1, 1].
+   * Smooth linear backgrounds cancel to zero by 8-fold star symmetry, while the
+   * concave 4-pointed sparkle boundary produces a sharp spike (~0.70 - 0.95).
    */
-  function evalZNCC(gray, gw, gh, x, y, tmpl) {
+  function evalGradNCC(grad, x, y, tmpl) {
     const s = tmpl.size;
-    if (x < 0 || y < 0 || x + s > gw || y + s > gh) return -1;
+    const w = grad.w;
+    const h = grad.h;
+    if (x < 0 || y < 0 || x + s > w || y + s > h) return -1;
 
+    const gx = grad.gx;
+    const gy = grad.gy;
     const pts = tmpl.pts;
     const len = pts.length;
-    const n = tmpl.n;
-    let sum = 0;
-    let sum2 = 0;
     let dot = 0;
+    let eng = 0;
 
-    for (let i = 0; i < len; i += 3) {
-      const g = gray[(y + pts[i + 1]) * gw + (x + pts[i])];
-      sum += g;
-      sum2 += g * g;
-      dot += g * pts[i + 2];
+    for (let i = 0; i < len; i += 4) {
+      const idx = (y + pts[i + 1]) * w + (x + pts[i]);
+      const igx = gx[idx];
+      const igy = gy[idx];
+      dot += igx * pts[i + 2] + igy * pts[i + 3];
+      eng += igx * igx + igy * igy;
     }
 
-    const variance = sum2 - (sum * sum) / n;
-    if (variance < 12 * n) return -1; // completely flat region
-    return dot / Math.sqrt(variance);
+    if (eng < 4 * tmpl.n) return -1;
+    return dot / Math.sqrt(eng);
+  }
+
+  /**
+   * Precompute matched cross-edge sample pairs (pure interior vs pure exterior
+   * stepped along each boundary pixel's local inward normal).
+   * Cancels out non-uniform backgrounds like glowing cyan rings, horizons, and tiles!
+   */
+  function getMatchedEdgePairs(mask) {
+    const isCustom = mask === maskCache.custom;
+    const key = isCustom ? `custom_${mask.width}x${mask.height}` : `${mask.width}x${mask.height}`;
+    if (edgePairsMemo.has(key)) return edgePairsMemo.get(key);
+
+    const mw = mask.width;
+    const mh = mask.height;
+    const a = mask.alphaMap;
+    const peak = mask.peak || BASE_MASK_PEAK;
+    const insideThresh = peak * 0.88;
+    const outsideThresh = peak * 0.015;
+    const gradThresh = peak * 0.12;
+
+    const baseStep = Math.max(2.0, Math.min(4.0, Math.min(mw, mh) * 0.075));
+    const stepCandidates = [baseStep, baseStep * 1.35, Math.max(1.8, baseStep * 0.75)];
+    const stride = mw >= 80 ? 2 : 1;
+
+    const pairs = []; // flat [inX, inY, outX, outY] in mask coordinates (outX/outY may extend into padding)
+
+    for (let y = 1; y < mh - 1; y += stride) {
+      const row = y * mw;
+      for (let x = 1; x < mw - 1; x += stride) {
+        const idx = row + x;
+        const mgx = (a[idx + 1] - a[idx - 1]) * 0.5;
+        const mgy = (a[idx + mw] - a[idx - mw]) * 0.5;
+        const mag = Math.hypot(mgx, mgy);
+        if (mag < gradThresh) continue;
+
+        const ux = mgx / mag;
+        const uy = mgy / mag;
+
+        for (let k = 0; k < stepCandidates.length; k++) {
+          const d = stepCandidates[k];
+          const inX = Math.round(x + ux * d);
+          const inY = Math.round(y + uy * d);
+          const outX = Math.round(x - ux * d);
+          const outY = Math.round(y - uy * d);
+
+          if (inX < 0 || inX >= mw || inY < 0 || inY >= mh) continue;
+          if (a[inY * mw + inX] < insideThresh) continue;
+
+          const outA =
+            outX >= 0 && outX < mw && outY >= 0 && outY < mh ? a[outY * mw + outX] : 0;
+          if (outA > outsideThresh) continue;
+
+          pairs.push(inX, inY, outX, outY);
+          break;
+        }
+      }
+    }
+
+    const result = new Int16Array(pairs);
+    if (edgePairsMemo.size > 160) edgePairsMemo.clear();
+    edgePairsMemo.set(key, result);
+    return result;
   }
 
   function quantile(arr, q) {
@@ -315,8 +427,10 @@
   }
 
   /**
-   * Per-channel adaptive opacity estimation bounded by physical C >= alpha * W.
-   * Prevents dark shadows on low-opacity / fade-in video frames AND removes subtle color cast.
+   * Per-channel adaptive opacity estimation using Matched Cross-Edge Pairs
+   * bounded by physical C >= alpha * W.
+   * Accurately recovers opacity even when a bright glowing ring or sharp horizon
+   * cuts directly through the sparkle, while preventing dark shadows on clean frames.
    */
   function estimateEffectiveAlpha(data, rw, rh, rx0, ry0, geo) {
     const alphaMap = geo.mask.alphaMap;
@@ -326,6 +440,7 @@
     const W = geo.watermarkValue;
     const insideThresh = peak * 0.85;
 
+    // 1. Collect interior distribution for physical non-negativity cap (and fallback)
     const inR = [];
     const inG = [];
     const inB = [];
@@ -334,7 +449,6 @@
     const outB = [];
 
     const step = mw >= 80 ? 2 : 1;
-
     for (let row = 0; row < rh; row += step) {
       const my = ry0 + row - geo.y;
       for (let col = 0; col < rw; col += step) {
@@ -360,30 +474,78 @@
       }
     }
 
-    if (inR.length < 12 || outR.length < 12) {
+    if (inR.length < 10) {
       return { detectedAlpha: 0, multipliers: [0, 0, 0], detected: false };
     }
 
-    const medIn = [quantile(inR, 0.5), quantile(inG, 0.5), quantile(inB, 0.5)];
-    const medOut = [quantile(outR, 0.5), quantile(outG, 0.5), quantile(outB, 0.5)];
-
-    // Physical non-negativity upper bound per channel: C >= alpha * W => alpha <= (p05 + 3) / W
+    // Physical non-negativity upper bound per channel: C >= alpha * W => alpha <= (p05 + 4) / W
     const p05In = [quantile(inR, 0.05), quantile(inG, 0.05), quantile(inB, 0.05)];
     const capByChannel = [
-      Math.max(0, Math.min(MAX_ALPHA, (p05In[0] + 3) / Math.max(1, W))),
-      Math.max(0, Math.min(MAX_ALPHA, (p05In[1] + 3) / Math.max(1, W))),
-      Math.max(0, Math.min(MAX_ALPHA, (p05In[2] + 3) / Math.max(1, W))),
+      Math.max(0, Math.min(MAX_ALPHA, (p05In[0] + 4) / Math.max(1, W))),
+      Math.max(0, Math.min(MAX_ALPHA, (p05In[1] + 4) / Math.max(1, W))),
+      Math.max(0, Math.min(MAX_ALPHA, (p05In[2] + 4) / Math.max(1, W))),
     ];
     const minPhysicalCap = Math.min(capByChannel[0], capByChannel[1], capByChannel[2]);
 
+    // 2. Primary estimator: Matched Cross-Edge Pairs around the 360-degree silhouette
+    const pairs = getMatchedEdgePairs(geo.mask);
+    const pairEsts = [[], [], []];
+
+    for (let i = 0; i < pairs.length; i += 4) {
+      const inCol = geo.x + pairs[i] - rx0;
+      const inRow = geo.y + pairs[i + 1] - ry0;
+      const outCol = geo.x + pairs[i + 2] - rx0;
+      const outRow = geo.y + pairs[i + 3] - ry0;
+
+      if (
+        inCol < 0 ||
+        inCol >= rw ||
+        inRow < 0 ||
+        inRow >= rh ||
+        outCol < 0 ||
+        outCol >= rw ||
+        outRow < 0 ||
+        outRow >= rh
+      ) {
+        continue;
+      }
+
+      const pIn = (inRow * rw + inCol) * 4;
+      const pOut = (outRow * rw + outCol) * 4;
+
+      for (let c = 0; c < 3; c++) {
+        const cOut = data[pOut + c];
+        const denom = W - cOut;
+        if (denom >= 18) {
+          pairEsts[c].push((data[pIn + c] - cOut) / denom);
+        }
+      }
+    }
+
     const rawEst = [null, null, null];
     const validEsts = [];
-    for (let c = 0; c < 3; c++) {
-      const denom = W - medOut[c];
-      if (denom >= 18) {
-        const e = (medIn[c] - medOut[c]) / denom;
-        rawEst[c] = e;
-        validEsts.push(e);
+    const useMatchedPairs =
+      pairEsts[0].length >= 10 || pairEsts[1].length >= 10 || pairEsts[2].length >= 10;
+
+    if (useMatchedPairs) {
+      for (let c = 0; c < 3; c++) {
+        if (pairEsts[c].length >= 8) {
+          const med = quantile(pairEsts[c], 0.5);
+          rawEst[c] = med;
+          validEsts.push(med);
+        }
+      }
+    } else if (outR.length >= 12) {
+      // Fallback for unusually thin/custom masks with few matched pairs
+      const medIn = [quantile(inR, 0.5), quantile(inG, 0.5), quantile(inB, 0.5)];
+      const medOut = [quantile(outR, 0.5), quantile(outG, 0.5), quantile(outB, 0.5)];
+      for (let c = 0; c < 3; c++) {
+        const denom = W - medOut[c];
+        if (denom >= 18) {
+          const e = (medIn[c] - medOut[c]) / denom;
+          rawEst[c] = e;
+          validEsts.push(e);
+        }
       }
     }
 
@@ -397,7 +559,7 @@
     let medEst = sorted[Math.floor(sorted.length / 2)];
 
     // A white/neutral watermark must lift all measurable channels positively
-    if (sorted[0] < 0.02) {
+    if (sorted[0] < 0.015) {
       medEst = Math.max(0, sorted[0]);
     }
 
@@ -407,10 +569,10 @@
       return { detectedAlpha: 0, multipliers: [0, 0, 0], detected: false };
     }
 
-    // Allow tight per-channel refinement (±0.04 around medEst) to neutralize slight color tint
+    // Allow tight per-channel refinement (±0.045 around medEst) to neutralize subtle H.264/color cast
     const multipliers = [0, 1, 2].map((c) => {
       let chAlpha = rawEst[c] !== null ? rawEst[c] : medEst;
-      chAlpha = Math.max(medEst - 0.04, Math.min(medEst + 0.04, chAlpha));
+      chAlpha = Math.max(medEst - 0.045, Math.min(medEst + 0.045, chAlpha));
       chAlpha = Math.max(0, Math.min(chAlpha, capByChannel[c], 0.85));
       return chAlpha / peak;
     });
@@ -423,26 +585,102 @@
   }
 
   /**
-   * Build grayscale Float32Array from RGBA buffer for fast ZNCC matching.
+   * Quick opacity check on a candidate geometry to verify it genuinely lifts RGB
+   * like a translucent white sparkle (rejects dark cutouts or colored UI icons).
    */
-  function rgbaToGray(data, w, h) {
-    const gray = new Float32Array(w * h);
-    for (let i = 0; i < w * h; i++) {
-      const p = i * 4;
-      gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-    }
-    return gray;
+  function verifyCandidateAlpha(ctx, imgWidth, imgHeight, geo) {
+    const pad = 6;
+    const rx0 = Math.max(0, geo.x - pad);
+    const ry0 = Math.max(0, geo.y - pad);
+    const rx1 = Math.min(imgWidth, geo.x + geo.width + pad);
+    const ry1 = Math.min(imgHeight, geo.y + geo.height + pad);
+    const rw = rx1 - rx0;
+    const rh = ry1 - ry0;
+    if (rw < 12 || rh < 12) return { detected: false, detectedAlpha: 0 };
+    const data = ctx.getImageData(rx0, ry0, rw, rh).data;
+    return estimateEffectiveAlpha(data, rw, rh, rx0, ry0, geo);
   }
 
   /**
-   * Wide bottom-right multi-scale ZNCC sparkle detector.
-   * Scans up to 30% x 30% of the bottom-right corner at ANY margin and ANY sparkle size.
-   * Runs coarse search on a <=240px grid, then refines at native 1px resolution (~15-35ms total).
+   * Refine a single coarse candidate at full native 1px resolution using Gradient-Normal NCC.
+   */
+  function refineCandidateAtFullRes(ctx, imgWidth, imgHeight, estX, estY, estSz, ds, options) {
+    const searchPad = Math.max(8, Math.round(ds * 4) + 6);
+    const fX0 = Math.max(0, estX - searchPad);
+    const fY0 = Math.max(0, estY - searchPad);
+    const fX1 = Math.min(imgWidth, estX + estSz + searchPad + Math.round(ds * 4));
+    const fY1 = Math.min(imgHeight, estY + estSz + searchPad + Math.round(ds * 4));
+    const fW = fX1 - fX0;
+    const fH = fY1 - fY0;
+
+    if (fW < 16 || fH < 16) return null;
+
+    const fineData = ctx.getImageData(fX0, fY0, fW, fH).data;
+    const fineGrad = computeGradFields(rgbaToGray(fineData, fW, fH), fW, fH);
+
+    const szSpan = Math.max(4, Math.round(ds * 3));
+    const szStepFine = szSpan > 8 ? 2 : 1;
+    const lxBase = estX - fX0;
+    const lyBase = estY - fY0;
+    const posSpan = Math.max(5, Math.round(ds * 2.5));
+
+    let fineBest = { score: -1, x: lxBase, y: lyBase, size: estSz };
+
+    for (let sz = Math.max(16, estSz - szSpan); sz <= estSz + szSpan; sz += szStepFine) {
+      if (sz >= fW || sz >= fH) continue;
+      const tmpl = getGradTemplate(sz);
+      for (let dy = -posSpan; dy <= posSpan; dy += 2) {
+        for (let dx = -posSpan; dx <= posSpan; dx += 2) {
+          const sc = evalGradNCC(fineGrad, lxBase + dx, lyBase + dy, tmpl);
+          if (sc > fineBest.score) {
+            fineBest = { score: sc, x: lxBase + dx, y: lyBase + dy, size: sz };
+          }
+        }
+      }
+    }
+
+    // Final 1px x 1px x 1px sub-pixel polish
+    let finalBest = { ...fineBest };
+    for (let sz = Math.max(16, fineBest.size - 4); sz <= fineBest.size + 4; sz++) {
+      if (sz >= fW || sz >= fH) continue;
+      const tmpl = getGradTemplate(sz);
+      for (let dy = -3; dy <= 3; dy++) {
+        for (let dx = -3; dx <= 3; dx++) {
+          const sc = evalGradNCC(fineGrad, fineBest.x + dx, fineBest.y + dy, tmpl);
+          if (sc > finalBest.score) {
+            finalBest = { score: sc, x: fineBest.x + dx, y: fineBest.y + dy, size: sz };
+          }
+        }
+      }
+    }
+
+    const mask = getResizedSquareMask(finalBest.size);
+    return {
+      score: finalBest.score,
+      geo: {
+        x: fX0 + finalBest.x,
+        y: fY0 + finalBest.y,
+        width: mask.width,
+        height: mask.height,
+        baseSize: mask.width,
+        defaultMargin: 0,
+        alphaGain: Number.isFinite(options.alphaGain) ? options.alphaGain : 1.0,
+        watermarkValue: Number.isFinite(options.watermarkValue) ? options.watermarkValue : 255,
+        mask,
+      },
+    };
+  }
+
+  /**
+   * Wide bottom-right multi-scale 2D Gradient-Normal NCC sparkle detector.
+   * Scans up to 35% x 35% of the bottom-right corner at ANY margin and ANY sparkle size.
+   * Refines the top-3 spatially distinct coarse peaks at native 1px resolution and
+   * validates positive translucent white lift so glowing/neon backgrounds never fool it.
    */
   function detectSparkleInCorner(ctx, imgWidth, imgHeight, options = {}) {
     if (imgWidth < 120 || imgHeight < 120) return null;
 
-    // 1. First check canonical Gemini placements (96x96 @ 64px & 48x48 @ 32px) with ±3px refinement
+    // 1. Check canonical Gemini placements (96x96 @ 64px & 48x48 @ 32px) with ±4px refinement
     const canonicalCandidates = [];
     if (imgWidth > 1024 && imgHeight > 1024) {
       canonicalCandidates.push(
@@ -460,16 +698,16 @@
     const canRoiX = imgWidth - canRoiSize;
     const canRoiY = imgHeight - canRoiSize;
     const canData = ctx.getImageData(canRoiX, canRoiY, canRoiSize, canRoiSize).data;
-    const canGray = rgbaToGray(canData, canRoiSize, canRoiSize);
+    const canGrad = computeGradFields(rgbaToGray(canData, canRoiSize, canRoiSize), canRoiSize, canRoiSize);
 
     let bestCanonical = { score: -1, geo: null };
     for (const cand of canonicalCandidates) {
-      const tmpl = getZNCCTemplate(cand.width, cand.width >= 72 ? 3 : 2);
-      for (let dy = -3; dy <= 3; dy++) {
-        for (let dx = -3; dx <= 3; dx++) {
+      const tmpl = getGradTemplate(cand.width);
+      for (let dy = -4; dy <= 4; dy++) {
+        for (let dx = -4; dx <= 4; dx++) {
           const lx = cand.x + dx - canRoiX;
           const ly = cand.y + dy - canRoiY;
-          const sc = evalZNCC(canGray, canRoiSize, canRoiSize, lx, ly, tmpl);
+          const sc = evalGradNCC(canGrad, lx, ly, tmpl);
           if (sc > bestCanonical.score) {
             bestCanonical = {
               score: sc,
@@ -480,14 +718,17 @@
       }
     }
 
-    // Only short-circuit before wide scan if canonical match is overwhelmingly strong (>= 0.84)
-    if (bestCanonical.score >= 0.84 && bestCanonical.geo) {
-      return { geo: bestCanonical.geo, zncc: bestCanonical.score, mode: "canonical" };
+    // Immediate short-circuit when canonical Gradient-NCC match is overwhelmingly strong
+    if (bestCanonical.score >= 0.78 && bestCanonical.geo) {
+      const alphaCheck = verifyCandidateAlpha(ctx, imgWidth, imgHeight, bestCanonical.geo);
+      if (alphaCheck.detected) {
+        return { geo: bestCanonical.geo, zncc: bestCanonical.score, mode: "canonical" };
+      }
     }
 
-    // 2. Wide bottom-right quadrant scan (up to 34% x 34% of image) on a downsampled coarse grid
-    const roiW = Math.min(imgWidth, Math.max(220, Math.round(imgWidth * 0.34)));
-    const roiH = Math.min(imgHeight, Math.max(220, Math.round(imgHeight * 0.34)));
+    // 2. Wide bottom-right quadrant scan (up to 35% x 35% of image) on a downsampled coarse grid
+    const roiW = Math.min(imgWidth, Math.max(220, Math.round(imgWidth * 0.35)));
+    const roiH = Math.min(imgHeight, Math.max(220, Math.round(imgHeight * 0.35)));
     const roiX = imgWidth - roiW;
     const roiY = imgHeight - roiH;
 
@@ -496,154 +737,143 @@
     const gw = Math.max(32, Math.round(roiW / ds));
     const gh = Math.max(32, Math.round(roiH / ds));
 
-    // Downsample ROI via an offscreen canvas (hardware-accelerated bilinear)
     const tmp = document.createElement("canvas");
     tmp.width = gw;
     tmp.height = gh;
     const tctx = tmp.getContext("2d", { willReadFrequently: true });
     tctx.drawImage(ctx.canvas, roiX, roiY, roiW, roiH, 0, 0, gw, gh);
     const coarseData = tctx.getImageData(0, 0, gw, gh).data;
-    const coarseGray = rgbaToGray(coarseData, gw, gh);
+    const coarseGrad = computeGradFields(rgbaToGray(coarseData, gw, gh), gw, gh);
 
     const minDim = Math.min(imgWidth, imgHeight);
-    const minSzFull = Math.max(24, Math.round(minDim * 0.025));
-    const maxSzFull = Math.min(Math.round(Math.min(roiW, roiH) * 0.65), Math.round(minDim * 0.14));
+    const minSzFull = Math.max(24, Math.round(minDim * 0.03));
+    const maxSzFull = Math.min(Math.round(Math.min(roiW, roiH) * 0.65), Math.round(minDim * 0.16));
 
     const minSzC = Math.max(14, Math.round(minSzFull / ds));
     const maxSzC = Math.min(Math.min(gw, gh) - 4, Math.max(minSzC + 4, Math.round(maxSzFull / ds)));
-    const sizeStep = Math.max(3, Math.round((maxSzC - minSzC) / 10));
+    const sizeStep = Math.max(2, Math.round((maxSzC - minSzC) / 12));
 
-    let bestCoarse = { score: -1, x: 0, y: 0, size: minSzC };
+    // Keep top-3 spatially distinct coarse peaks so a spurious highlight can never hide the true sparkle
+    const topPeaks = [];
+
     for (let sz = minSzC; sz <= maxSzC; sz += sizeStep) {
-      const tmpl = getZNCCTemplate(sz, sz >= 36 ? 3 : 2);
-      const posStep = Math.max(2, Math.floor(sz / 8));
+      const tmpl = getGradTemplate(sz);
+      const posStep = Math.max(2, Math.floor(sz / 9));
       for (let y = 0; y <= gh - sz; y += posStep) {
         for (let x = 0; x <= gw - sz; x += posStep) {
-          const sc = evalZNCC(coarseGray, gw, gh, x, y, tmpl);
-          if (sc > bestCoarse.score) {
-            bestCoarse = { score: sc, x, y, size: sz };
+          const sc = evalGradNCC(coarseGrad, x, y, tmpl);
+          if (sc < 0.36) continue;
+
+          const cx = x + sz * 0.5;
+          const cy = y + sz * 0.5;
+          let merged = false;
+          for (let k = 0; k < topPeaks.length; k++) {
+            const p = topPeaks[k];
+            const minSep = Math.max(sz, p.size) * 0.55;
+            if (Math.hypot(cx - p.cx, cy - p.cy) < minSep) {
+              if (sc > p.score) {
+                topPeaks[k] = { score: sc, x, y, size: sz, cx, cy };
+              }
+              merged = true;
+              break;
+            }
+          }
+          if (!merged) {
+            if (topPeaks.length < 4) {
+              topPeaks.push({ score: sc, x, y, size: sz, cx, cy });
+            } else {
+              let worstIdx = 0;
+              for (let k = 1; k < topPeaks.length; k++) {
+                if (topPeaks[k].score < topPeaks[worstIdx].score) worstIdx = k;
+              }
+              if (sc > topPeaks[worstIdx].score) {
+                topPeaks[worstIdx] = { score: sc, x, y, size: sz, cx, cy };
+              }
+            }
           }
         }
       }
     }
 
-    // Compare best coarse match vs. best canonical fallback
-    if (bestCoarse.score < 0.56) {
-      if (bestCanonical.score >= 0.42 && bestCanonical.geo) {
-        return { geo: bestCanonical.geo, zncc: bestCanonical.score, mode: "canonical" };
-      }
-      return null;
-    }
+    topPeaks.sort((a, b) => b.score - a.score);
 
-    // 3. Full-resolution 1px refinement around the coarse winner!
-    const estX = roiX + Math.round(bestCoarse.x * ds);
-    const estY = roiY + Math.round(bestCoarse.y * ds);
-    const estSz = Math.round(bestCoarse.size * ds);
-
-    const searchPad = Math.max(8, Math.round(ds * 4) + 6);
-    const fX0 = Math.max(0, estX - searchPad);
-    const fY0 = Math.max(0, estY - searchPad);
-    const fX1 = Math.min(imgWidth, estX + estSz + searchPad + Math.round(ds * 4));
-    const fY1 = Math.min(imgHeight, estY + estSz + searchPad + Math.round(ds * 4));
-    const fW = fX1 - fX0;
-    const fH = fY1 - fY0;
-
-    if (fW < 16 || fH < 16) return null;
-
-    const fineData = ctx.getImageData(fX0, fY0, fW, fH).data;
-    const fineGray = rgbaToGray(fineData, fW, fH);
-
-    const szSpan = Math.max(4, Math.round(ds * 3));
-    const szStepFine = szSpan > 8 ? 2 : 1;
-    let fineBest = { score: -1, x: estX - fX0, y: estY - fY0, size: estSz };
-
-    for (let sz = Math.max(16, estSz - szSpan); sz <= estSz + szSpan; sz += szStepFine) {
-      if (sz >= fW || sz >= fH) continue;
-      const tmpl = getZNCCTemplate(sz, sz >= 64 ? 3 : 2);
-      const lxBase = estX - fX0;
-      const lyBase = estY - fY0;
-      const posSpan = Math.max(5, Math.round(ds * 2.5));
-      for (let dy = -posSpan; dy <= posSpan; dy += 2) {
-        for (let dx = -posSpan; dx <= posSpan; dx += 2) {
-          const sc = evalZNCC(fineGray, fW, fH, lxBase + dx, lyBase + dy, tmpl);
-          if (sc > fineBest.score) {
-            fineBest = { score: sc, x: lxBase + dx, y: lyBase + dy, size: sz };
-          }
-        }
+    // 3. Full-resolution 1px refinement on up to top-3 spatially distinct coarse peaks
+    const refinedCandidates = [];
+    const maxToRefine = Math.min(3, topPeaks.length);
+    for (let i = 0; i < maxToRefine; i++) {
+      const p = topPeaks[i];
+      const estX = roiX + Math.round(p.x * ds);
+      const estY = roiY + Math.round(p.y * ds);
+      const estSz = Math.round(p.size * ds);
+      const refined = refineCandidateAtFullRes(ctx, imgWidth, imgHeight, estX, estY, estSz, ds, options);
+      if (refined && refined.score >= 0.46) {
+        refinedCandidates.push({ ...refined, mode: "auto-scan" });
       }
     }
 
-    // Final 1px polish around fineBest (exact stride=1 for crisp sub-pixel lock)
-    let finalBest = { ...fineBest };
-    for (let sz = Math.max(16, fineBest.size - 4); sz <= fineBest.size + 4; sz++) {
-      if (sz >= fW || sz >= fH) continue;
-      const tmpl = getZNCCTemplate(sz, sz >= 72 ? 2 : 1);
-      for (let dy = -3; dy <= 3; dy++) {
-        for (let dx = -3; dx <= 3; dx++) {
-          const sc = evalZNCC(fineGray, fW, fH, fineBest.x + dx, fineBest.y + dy, tmpl);
-          if (sc > finalBest.score) {
-            finalBest = { score: sc, x: fineBest.x + dx, y: fineBest.y + dy, size: sz };
-          }
-        }
+    if (bestCanonical.geo && bestCanonical.score >= 0.42) {
+      refinedCandidates.push({
+        score: bestCanonical.score,
+        geo: bestCanonical.geo,
+        mode: "canonical",
+      });
+    }
+
+    // Sort strongest Gradient-NCC first and pick the strongest candidate with verified positive alpha lift
+    refinedCandidates.sort((a, b) => b.score - a.score);
+
+    for (const cand of refinedCandidates) {
+      const minScore = cand.mode === "canonical" ? 0.42 : 0.48;
+      if (cand.score < minScore) continue;
+      const alphaCheck = verifyCandidateAlpha(ctx, imgWidth, imgHeight, cand.geo);
+      if (alphaCheck.detected) {
+        return {
+          zncc: cand.score,
+          mode: cand.mode,
+          geo: cand.geo,
+        };
       }
     }
 
-    // Pick whichever beat the other between wide-scan and canonical
-    if (bestCanonical.geo && bestCanonical.score > finalBest.score) {
-      if (bestCanonical.score >= 0.45) {
-        return { geo: bestCanonical.geo, zncc: bestCanonical.score, mode: "canonical" };
-      }
-      return null;
-    }
-
-    if (finalBest.score < 0.56) {
-      if (bestCanonical.score >= 0.45 && bestCanonical.geo) {
-        return { geo: bestCanonical.geo, zncc: bestCanonical.score, mode: "canonical" };
-      }
-      return null;
-    }
-
-    const mask = getResizedSquareMask(finalBest.size);
-    return {
-      zncc: finalBest.score,
-      mode: "auto-scan",
-      geo: {
-        x: fX0 + finalBest.x,
-        y: fY0 + finalBest.y,
-        width: mask.width,
-        height: mask.height,
-        baseSize: mask.width,
-        defaultMargin: 0,
-        alphaGain: Number.isFinite(options.alphaGain) ? options.alphaGain : 1.0,
-        watermarkValue: Number.isFinite(options.watermarkValue) ? options.watermarkValue : 255,
-        mask,
-      },
-    };
+    return null;
   }
 
   /**
-   * Fast localized ZNCC verification at a known geometry (<0.15ms).
+   * Fast localized 2D Gradient-Normal NCC verification at a known geometry (<0.15ms).
    * Used during video playback/export to confirm the locked watermark is still present
-   * on the current frame and automatically trigger re-detection on scene/clip changes.
+   * even when glowing lights or bright moving objects pass behind it.
    */
   function verifyGeometryZNCC(ctx, imgWidth, imgHeight, geo) {
     if (!geo || geo.width < 12 || geo.height < 12) return -1;
-    const x0 = Math.max(0, geo.x);
-    const y0 = Math.max(0, geo.y);
-    const x1 = Math.min(imgWidth, geo.x + geo.width);
-    const y1 = Math.min(imgHeight, geo.y + geo.height);
+    const pad = 2;
+    const x0 = Math.max(0, geo.x - pad);
+    const y0 = Math.max(0, geo.y - pad);
+    const x1 = Math.min(imgWidth, geo.x + geo.width + pad);
+    const y1 = Math.min(imgHeight, geo.y + geo.height + pad);
     const rw = x1 - x0;
     const rh = y1 - y0;
     if (rw < geo.width || rh < geo.height) return -1;
 
     const data = ctx.getImageData(x0, y0, rw, rh).data;
-    const gray = rgbaToGray(data, rw, rh);
-    const tmpl = getZNCCTemplate(geo.width, geo.width >= 64 ? 3 : 2);
-    return evalZNCC(gray, rw, rh, 0, 0, tmpl);
+    const grad = computeGradFields(rgbaToGray(data, rw, rh), rw, rh);
+    const tmpl = getGradTemplate(geo.width);
+    const lx = geo.x - x0;
+    const ly = geo.y - y0;
+
+    // Check ±1px jitter tolerance for subtle video motion/codec shifts
+    let best = evalGradNCC(grad, lx, ly, tmpl);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const sc = evalGradNCC(grad, lx + dx, ly + dy, tmpl);
+        if (sc > best) best = sc;
+      }
+    }
+    return best;
   }
 
   /**
-   * Localized multi-scale ZNCC snap around a user-clicked point (cx, cy).
+   * Localized multi-scale Gradient-Normal NCC snap around a user-clicked point (cx, cy).
    * Allows removing sparkles located anywhere on the canvas with one tap/click.
    */
   function detectSparkleNearPoint(ctx, imgWidth, imgHeight, cx, cy, options = {}) {
@@ -661,22 +891,22 @@
     if (fW < 24 || fH < 24) return null;
 
     const data = ctx.getImageData(fX0, fY0, fW, fH).data;
-    const gray = rgbaToGray(data, fW, fH);
+    const grad = computeGradFields(rgbaToGray(data, fW, fH), fW, fH);
     const lcx = cx - fX0;
     const lcy = cy - fY0;
 
     let best = { score: -1, x: 0, y: 0, size: Math.round((minSz + maxSz) / 2) };
-    const szStep = Math.max(4, Math.round((maxSz - minSz) / 14));
+    const szStep = Math.max(3, Math.round((maxSz - minSz) / 16));
     for (let sz = minSz; sz <= maxSz; sz += szStep) {
       if (sz >= fW || sz >= fH) continue;
-      const tmpl = getZNCCTemplate(sz, sz >= 64 ? 3 : 2);
+      const tmpl = getGradTemplate(sz);
       const bx = Math.round(lcx - sz / 2);
       const by = Math.round(lcy - sz / 2);
       const span = Math.round(sz * 0.45);
       const step = Math.max(2, Math.floor(sz / 10));
       for (let dy = -span; dy <= span; dy += step) {
         for (let dx = -span; dx <= span; dx += step) {
-          const sc = evalZNCC(gray, fW, fH, bx + dx, by + dy, tmpl);
+          const sc = evalGradNCC(grad, bx + dx, by + dy, tmpl);
           if (sc > best.score) best = { score: sc, x: bx + dx, y: by + dy, size: sz };
         }
       }
@@ -686,10 +916,10 @@
     let fine = { ...best };
     for (let sz = Math.max(16, best.size - 4); sz <= best.size + 4; sz++) {
       if (sz >= fW || sz >= fH) continue;
-      const tmpl = getZNCCTemplate(sz, sz >= 72 ? 2 : 1);
+      const tmpl = getGradTemplate(sz);
       for (let dy = -4; dy <= 4; dy++) {
         for (let dx = -4; dx <= 4; dx++) {
-          const sc = evalZNCC(gray, fW, fH, best.x + dx, best.y + dy, tmpl);
+          const sc = evalGradNCC(grad, best.x + dx, best.y + dy, tmpl);
           if (sc > fine.score) fine = { score: sc, x: best.x + dx, y: best.y + dy, size: sz };
         }
       }
@@ -761,9 +991,11 @@
   }
 
   /**
-   * Smooth the 2px silhouette transition band (1px inside + 1px outside the mask outline)
-   * where sub-pixel resizing, JPEG, or H.264/VP9 compression leaves faint hairline ringing.
-   * Leaves 100% of interior texture untouched.
+   * Smooth the narrow 1-2px silhouette transition band where sub-pixel resizing,
+   * JPEG, or H.264/VP9 compression leaves faint hairline ringing.
+   * Uses 4-axis structure-preserving directional interpolation so sharp background
+   * lines (like glowing cyan neon rings, horizons, or pillars) pass straight through
+   * without blurring or darkening!
    */
   function cleanBoundaryFringe(data, rw, rh, rx0, ry0, geo, avgGain) {
     const alphaMap = geo.mask.alphaMap;
@@ -773,7 +1005,7 @@
     if (peak < 0.03) return;
 
     const lowEdge = peak * 0.04;
-    const highEdge = peak * 0.9;
+    const highEdge = peak * 0.92;
 
     const getAlphaAt = (row, col) => {
       const my = ry0 + row - geo.y;
@@ -782,7 +1014,6 @@
       return Math.min(MAX_ALPHA, alphaMap[my * mw + mx] * avgGain);
     };
 
-    // Mark every pixel within 1px of the mask edge transition (both just inside and just outside)
     const isBand = new Uint8Array(rw * rh);
     for (let row = 1; row < rh - 1; row++) {
       for (let col = 1; col < rw - 1; col++) {
@@ -791,18 +1022,17 @@
           isBand[row * rw + col] = 1;
           continue;
         }
-        // Check 4-connected neighbors: if this pixel borders the transition edge, include it in the 2px band
-        const hasInsideNeighbor =
-          getAlphaAt(row - 1, col) > lowEdge ||
-          getAlphaAt(row + 1, col) > lowEdge ||
-          getAlphaAt(row, col - 1) > lowEdge ||
-          getAlphaAt(row, col + 1) > lowEdge;
-        const hasOutsideNeighbor =
-          getAlphaAt(row - 1, col) < highEdge ||
-          getAlphaAt(row + 1, col) < highEdge ||
-          getAlphaAt(row, col - 1) < highEdge ||
-          getAlphaAt(row, col + 1) < highEdge;
-
+        // 8-connected 1px collar covers 45-degree diagonal concave arcs and sharp tips
+        let hasInsideNeighbor = false;
+        let hasOutsideNeighbor = false;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const na = getAlphaAt(row + dy, col + dx);
+            if (na > lowEdge) hasInsideNeighbor = true;
+            if (na < highEdge) hasOutsideNeighbor = true;
+          }
+        }
         if ((a <= lowEdge && hasInsideNeighbor) || (a >= highEdge && hasOutsideNeighbor)) {
           isBand[row * rw + col] = 1;
         }
@@ -810,6 +1040,12 @@
     }
 
     const copy = new Uint8ClampedArray(data);
+    const axes = [
+      [1, 0],  // horizontal
+      [0, 1],  // vertical
+      [1, 1],  // main diagonal
+      [1, -1], // anti-diagonal
+    ];
 
     for (let row = 1; row < rh - 1; row++) {
       for (let col = 1; col < rw - 1; col++) {
@@ -820,22 +1056,79 @@
         let bSum = 0;
         let wSum = 0;
 
-        for (let dy = -3; dy <= 3; dy++) {
-          const nr = row + dy;
-          if (nr < 0 || nr >= rh) continue;
-          for (let dx = -3; dx <= 3; dx++) {
-            const nc = col + dx;
-            if (nc < 0 || nc >= rw) continue;
-            // Sample strictly from clean non-band pixels (pure inside or pure outside)
-            if (isBand[nr * rw + nc]) continue;
-            const dist2 = dx * dx + dy * dy;
-            if (dist2 === 0 || dist2 > 10) continue;
-            const np = (nr * rw + nc) * 4;
-            const weight = 1 / dist2;
-            rSum += copy[np] * weight;
-            gSum += copy[np + 1] * weight;
-            bSum += copy[np + 2] * weight;
+        // 1. Structure-preserving 4-axis directional interpolation
+        for (let aIdx = 0; aIdx < 4; aIdx++) {
+          const ax = axes[aIdx][0];
+          const ay = axes[aIdx][1];
+          const maxStep = ax !== 0 && ay !== 0 ? 4 : 5;
+
+          let p1 = -1;
+          let d1 = 0;
+          for (let s = 1; s <= maxStep; s++) {
+            const nr = row + ay * s;
+            const nc = col + ax * s;
+            if (nr < 0 || nr >= rh || nc < 0 || nc >= rw) break;
+            if (!isBand[nr * rw + nc]) {
+              p1 = (nr * rw + nc) * 4;
+              d1 = s;
+              break;
+            }
+          }
+
+          let p2 = -1;
+          let d2 = 0;
+          for (let s = 1; s <= maxStep; s++) {
+            const nr = row - ay * s;
+            const nc = col - ax * s;
+            if (nr < 0 || nr >= rh || nc < 0 || nc >= rw) break;
+            if (!isBand[nr * rw + nc]) {
+              p2 = (nr * rw + nc) * 4;
+              d2 = s;
+              break;
+            }
+          }
+
+          if (p1 >= 0 && p2 >= 0) {
+            const totalD = d1 + d2;
+            const t1 = d2 / totalD;
+            const t2 = d1 / totalD;
+            const ir = copy[p1] * t1 + copy[p2] * t2;
+            const ig = copy[p1 + 1] * t1 + copy[p2 + 1] * t2;
+            const ib = copy[p1 + 2] * t1 + copy[p2 + 2] * t2;
+
+            // Opposite endpoints with matching color indicate the true background edge direction
+            const pairDiff =
+              Math.abs(copy[p1] - copy[p2]) +
+              Math.abs(copy[p1 + 1] - copy[p2 + 1]) +
+              Math.abs(copy[p1 + 2] - copy[p2 + 2]);
+            const distScale = ax !== 0 && ay !== 0 ? 0.75 : 1.0;
+            const weight = distScale / (1 + pairDiff * pairDiff * 0.025 + totalD * 0.2);
+
+            rSum += ir * weight;
+            gSum += ig * weight;
+            bSum += ib * weight;
             wSum += weight;
+          }
+        }
+
+        // 2. Fallback to nearest clean neighbors only if no opposite pair was found
+        if (wSum <= 0) {
+          for (let dy = -3; dy <= 3; dy++) {
+            const nr = row + dy;
+            if (nr < 0 || nr >= rh) continue;
+            for (let dx = -3; dx <= 3; dx++) {
+              const nc = col + dx;
+              if (nc < 0 || nc >= rw) continue;
+              if (isBand[nr * rw + nc]) continue;
+              const dist2 = dx * dx + dy * dy;
+              if (dist2 === 0 || dist2 > 10) continue;
+              const np = (nr * rw + nc) * 4;
+              const weight = 1 / dist2;
+              rSum += copy[np] * weight;
+              gSum += copy[np + 1] * weight;
+              bSum += copy[np + 2] * weight;
+              wSum += weight;
+            }
           }
         }
 
@@ -847,7 +1140,7 @@
           const diff =
             (Math.abs(copy[p] - nrVal) + Math.abs(copy[p + 1] - ngVal) + Math.abs(copy[p + 2] - nbVal)) /
             3;
-          const blend = diff > 4 ? 0.92 : 0.55;
+          const blend = diff > 2.5 ? 0.96 : 0.72;
 
           data[p] = Math.round(copy[p] * (1 - blend) + nrVal * blend);
           data[p + 1] = Math.round(copy[p + 1] * (1 - blend) + ngVal * blend);
@@ -861,7 +1154,7 @@
    * Unblend a single resolved geometry in-place on ctx.
    */
   function unblendGeometry(ctx, imgWidth, imgHeight, geo, options = {}) {
-    const pad = 5;
+    const pad = 7;
     const rx0 = Math.max(0, geo.x - pad);
     const ry0 = Math.max(0, geo.y - pad);
     const rx1 = Math.min(imgWidth, geo.x + geo.width + pad);
@@ -930,8 +1223,8 @@
   /**
    * Core reverse-alpha unblending pass on a CanvasRenderingContext2D.
    * Supports:
-   *  - Auto mode: multi-scale wide-corner ZNCC detection + up to 2 passes (handles double watermarks!)
-   *  - Locked geometry (for 60fps video playback/export after initial detection)
+   *  - Auto mode: multi-scale wide-corner Gradient-Normal NCC detection + up to 2 passes
+   *  - Locked geometry (for 60fps video playback/export with self-healing clip tracking)
    *  - Manual preset / offset / scale overrides from the Adjust Alignment drawer
    */
   function removeWatermarkFromContext(ctx, imgWidth, imgHeight, options = {}) {
@@ -958,16 +1251,16 @@
 
       // If this lock came from auto-detection on a video, verify it still matches this frame!
       if (options.verifyLocked && !options.isManualLock) {
-        const currentZncc = verifyGeometryZNCC(ctx, imgWidth, imgHeight, lockedGeo);
-        if (currentZncc >= 0.48) {
+        const currentScore = verifyGeometryZNCC(ctx, imgWidth, imgHeight, lockedGeo);
+        if (currentScore >= 0.38) {
           const res = unblendGeometry(ctx, imgWidth, imgHeight, lockedGeo, options);
           if (res.detected) {
-            return { ...res, zncc: currentZncc, lockValid: true };
+            return { ...res, zncc: currentScore, lockValid: true };
           }
         }
-        // Lock lost on this clip/frame: fall through to re-detect if allowed!
-        if (!options.allowRedetect) {
-          return { ...lockedGeo, detectedAlpha: 0, detected: false, zncc: currentZncc, lockValid: false };
+        // Lock lost on this clip/frame: immediately re-detect unless explicitly disabled
+        if (options.allowRedetect === false) {
+          return { ...lockedGeo, detectedAlpha: 0, detected: false, zncc: currentScore, lockValid: false };
         }
       } else {
         const res = unblendGeometry(ctx, imgWidth, imgHeight, lockedGeo, options);
@@ -986,6 +1279,7 @@
           ...resolveGeometry(imgWidth, imgHeight, options),
           detectedAlpha: 0,
           detected: false,
+          lockValid: false,
         };
       }
 
@@ -1011,7 +1305,7 @@
       // (handles re-generated/padded images that carry both an outer and inner sparkle)
       if (!hasManualNudge && firstRes.detected && !options.singlePass) {
         const secondHit = detectSparkleInCorner(ctx, imgWidth, imgHeight, options);
-        if (secondHit && secondHit.zncc >= 0.72) {
+        if (secondHit && secondHit.zncc >= 0.68) {
           const dist = Math.hypot(
             secondHit.geo.x - targetGeo.x,
             secondHit.geo.y - targetGeo.y
@@ -1022,7 +1316,7 @@
         }
       }
 
-      return { ...firstRes, zncc: firstHit.zncc };
+      return { ...firstRes, zncc: firstHit.zncc, lockValid: firstRes.detected };
     }
 
     // Explicit manual preset (48x48, 96x96, or Custom PNG)
