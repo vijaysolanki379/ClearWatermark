@@ -23,9 +23,13 @@
     showReticle: false,
     reticleTimer: null,
     videoRafId: null,
+    videoVfcHandle: null,
+    videoUiRafId: null,
     activeVideoExport: null,
-    videoTracker: null,
+    videoPreview: null,
     lastVideoTime: -1,
+    lastPreviewRestored: false,
+    previewHasPainted: false,
     imageDetectedRegions: null,
     imageCacheKey: "",
     imageRenderDirty: true,
@@ -240,22 +244,44 @@
     state.imageRenderDirty = true;
   }
 
+  function stopVideoPlaybackLoops() {
+    if (state.videoRafId) {
+      cancelAnimationFrame(state.videoRafId);
+      state.videoRafId = null;
+    }
+    if (state.videoUiRafId) {
+      cancelAnimationFrame(state.videoUiRafId);
+      state.videoUiRafId = null;
+    }
+    if (
+      state.videoVfcHandle !== null &&
+      el.sourceVideo &&
+      typeof el.sourceVideo.cancelVideoFrameCallback === "function"
+    ) {
+      try {
+        el.sourceVideo.cancelVideoFrameCallback(state.videoVfcHandle);
+      } catch {
+        // ignore
+      }
+      state.videoVfcHandle = null;
+    }
+  }
+
   function resetToUploadView() {
     if (state.activeVideoExport) {
       state.activeVideoExport.abort();
       state.activeVideoExport = null;
     }
-    if (state.videoRafId) {
-      cancelAnimationFrame(state.videoRafId);
-      state.videoRafId = null;
-    }
-    if (state.videoTracker) {
-      state.videoTracker.release();
-      state.videoTracker = null;
+    stopVideoPlaybackLoops();
+    if (state.videoPreview) {
+      state.videoPreview.dispose();
+      state.videoPreview = null;
     }
     if (state.sourceVideoUrl) {
       el.sourceVideo.onloadedmetadata = null;
       el.sourceVideo.onseeked = null;
+      el.sourceVideo.onpause = null;
+      el.sourceVideo.onended = null;
       el.sourceVideo.onerror = null;
       el.sourceVideo.pause();
       el.sourceVideo.removeAttribute("src");
@@ -275,6 +301,8 @@
 
     state.mediaType = null;
     state.lastVideoTime = -1;
+    state.lastPreviewRestored = false;
+    state.previewHasPainted = false;
     state.manualPickedGeo = null;
     state.pickMode = false;
     state.cornerZoom = false;
@@ -398,57 +426,97 @@
     updateReticle(geo);
   }
 
-  function renderCurrentVideoFrame(forceRedetect = false) {
+  function blitVideoToCanvas(canvas, w, h) {
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(el.sourceVideo, 0, 0, w, h);
+  }
+
+  function handleVideoPreviewResult(res) {
+    if (state.mediaType !== "video" || !res) return;
+    const w = res.frameWidth || el.sourceVideo.videoWidth;
+    const h = res.frameHeight || el.sourceVideo.videoHeight;
+    if (!w || !h) return;
+
+    if (el.previewCanvas.width !== w || el.previewCanvas.height !== h) {
+      el.previewCanvas.width = w;
+      el.previewCanvas.height = h;
+    }
+
+    const prevCtx = el.previewCanvas.getContext("2d");
+    state.lastPreviewRestored = Boolean(res.restored);
+
+    if (res.restored && res.bitmap) {
+      prevCtx.drawImage(res.bitmap, 0, 0, w, h);
+    } else if (res.restored && res.fallbackCanvas) {
+      prevCtx.drawImage(res.fallbackCanvas, 0, 0, w, h);
+    } else if (el.sourceVideo.readyState >= 2) {
+      prevCtx.drawImage(el.sourceVideo, 0, 0, w, h);
+    }
+
+    state.previewHasPainted = true;
+    el.maskStatusDisplay.textContent = formatDetectionStatus(res, true);
+
+    if (res.detected && res.width > 0 && res.height > 0) {
+      const ox = ((res.x + res.width / 2) / w) * 100;
+      const oy = ((res.y + res.height / 2) / h) * 100;
+      el.canvasFrame.style.transformOrigin = `${ox.toFixed(1)}% ${oy.toFixed(1)}%`;
+    } else {
+      el.canvasFrame.style.transformOrigin = "50% 50%";
+    }
+    updateReticle(res.detected ? res : null);
+  }
+
+  function ensureVideoPreviewScheduler() {
+    if (!state.videoPreview) {
+      state.videoPreview = window.VideoEngine.createVideoPreviewScheduler({
+        onResult: handleVideoPreviewResult,
+      });
+    }
+    return state.videoPreview;
+  }
+
+  /**
+   * Lightweight, non-blocking main-thread video frame presentation + async worker dispatch.
+   * Never performs synchronous detection or getImageData() on the main thread during playback.
+   */
+  function renderCurrentVideoFrame(forceRedetect = false, presentedMediaTime = null) {
     if (state.mediaType !== "video" || el.sourceVideo.readyState < 2) return;
     const w = el.sourceVideo.videoWidth;
     const h = el.sourceVideo.videoHeight;
     if (!w || !h) return;
 
-    const curTime = el.sourceVideo.currentTime;
+    const curTime = Number.isFinite(presentedMediaTime)
+      ? presentedMediaTime
+      : el.sourceVideo.currentTime;
     if (!forceRedetect && Math.abs(curTime - state.lastVideoTime) < 0.0005) {
       return;
     }
     state.lastVideoTime = curTime;
 
-    if (el.originalCanvas.width !== w || el.originalCanvas.height !== h) {
-      el.originalCanvas.width = w;
-      el.originalCanvas.height = h;
+    // 1. Lightweight GPU blit for Original comparison layer (skipped when in Clean-only view)
+    if (state.viewMode !== "clean") {
+      blitVideoToCanvas(el.originalCanvas, w, h);
     }
 
-    const origCtx = el.originalCanvas.getContext("2d");
-    origCtx.drawImage(el.sourceVideo, 0, 0, w, h);
-
-    if (!state.videoTracker) {
-      state.videoTracker = window.VideoEngine.createVideoTracker();
+    // 2. Keep preview canvas immediately populated on initial paint or clean (watermark-free) segments
+    if (!state.previewHasPainted || !state.lastPreviewRestored) {
+      blitVideoToCanvas(el.previewCanvas, w, h);
+      state.previewHasPainted = true;
     }
 
-    const frameOpts = {
-      ...state.options,
-      singlePass: true,
-    };
-
-    if (state.manualPickedGeo) {
-      frameOpts.lockedGeometry = state.manualPickedGeo;
-      frameOpts.isManualLock = true;
-    }
-
-    const geo = window.VideoEngine.renderCleanVideoFrame(
+    // 3. Submit newest frame asynchronously to latest-frame-only Web Worker (zero main-thread blocking)
+    const scheduler = ensureVideoPreviewScheduler();
+    scheduler.submitFrame(
       el.sourceVideo,
-      el.previewCanvas,
-      frameOpts,
-      state.videoTracker,
-      forceRedetect
+      state.options,
+      state.manualPickedGeo,
+      forceRedetect,
+      curTime
     );
-
-    if (geo) {
-      el.maskStatusDisplay.textContent = formatDetectionStatus(geo, true);
-      if (geo.detected) {
-        const ox = ((geo.x + geo.width / 2) / w) * 100;
-        const oy = ((geo.y + geo.height / 2) / h) * 100;
-        el.canvasFrame.style.transformOrigin = `${ox.toFixed(1)}% ${oy.toFixed(1)}%`;
-      }
-      updateReticle(geo);
-    }
   }
 
   function renderActiveMedia(forceRedetect = false) {
@@ -457,6 +525,9 @@
       renderCurrentImage(forceRedetect);
     } else if (state.mediaType === "video") {
       state.lastVideoTime = -1;
+      if (state.videoPreview) {
+        state.videoPreview.invalidate(Boolean(forceRedetect));
+      }
       renderCurrentVideoFrame(forceRedetect);
     }
   }
@@ -466,6 +537,12 @@
     el.modeButtons.forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.viewMode === mode);
     });
+
+    if (mode !== "clean" && state.mediaType === "video" && el.sourceVideo.readyState >= 2) {
+      const vw = el.sourceVideo.videoWidth;
+      const vh = el.sourceVideo.videoHeight;
+      if (vw && vh) blitVideoToCanvas(el.originalCanvas, vw, vh);
+    }
 
     if (mode === "split") {
       el.beforeLayer.hidden = false;
@@ -544,9 +621,10 @@
     showUploadError("");
     await window.WatermarkEngine.preloadMasks();
 
-    if (state.videoTracker) {
-      state.videoTracker.release();
-      state.videoTracker = null;
+    stopVideoPlaybackLoops();
+    if (state.videoPreview) {
+      state.videoPreview.dispose();
+      state.videoPreview = null;
     }
     if (state.sourceVideoUrl) {
       URL.revokeObjectURL(state.sourceVideoUrl);
@@ -554,6 +632,8 @@
     const url = URL.createObjectURL(file);
     state.sourceVideoUrl = url;
     state.lastVideoTime = -1;
+    state.lastPreviewRestored = false;
+    state.previewHasPainted = false;
 
     el.sourceVideo.src = url;
     el.sourceVideo.muted = false;
@@ -566,7 +646,7 @@
         showUploadError("Could not read video dimensions.");
         return;
       }
-      state.videoTracker = window.VideoEngine.createVideoTracker();
+      ensureVideoPreviewScheduler();
       resetAlignmentOptions(false);
       switchToEditor("video", file.name, w, h);
       state.viewMode = "split";
@@ -579,7 +659,27 @@
 
     el.sourceVideo.onseeked = () => {
       state.lastVideoTime = -1;
+      if (state.videoPreview) {
+        state.videoPreview.invalidate(true);
+      }
       renderCurrentVideoFrame(true);
+    };
+
+    el.sourceVideo.onpause = () => {
+      stopVideoPlaybackLoops();
+      syncVideoPlayIcon();
+      if (state.mediaType === "video" && el.sourceVideo.readyState >= 2) {
+        state.lastVideoTime = -1;
+        if (state.videoPreview) {
+          state.videoPreview.invalidate(false);
+        }
+        renderCurrentVideoFrame(false);
+      }
+    };
+
+    el.sourceVideo.onended = () => {
+      stopVideoPlaybackLoops();
+      syncVideoPlayIcon();
     };
 
     el.sourceVideo.onerror = () => {
@@ -622,8 +722,8 @@
   }
 
   function resetAlignmentOptions(rerender = true) {
-    if (state.videoTracker) {
-      state.videoTracker.reset();
+    if (state.videoPreview) {
+      state.videoPreview.reset();
     }
     state.imageDetectedRegions = null;
     state.manualPickedGeo = null;
@@ -711,7 +811,7 @@
 
     const format = el.exportFormatSelect.value || "webm";
     const baseName = stripExtension(state.fileName);
-    const trackedRegions = state.videoTracker ? state.videoTracker.getLockedRegions() : [];
+    const trackedRegions = state.videoPreview ? state.videoPreview.getLockedRegions() : [];
 
     el.exportVideoBtn.disabled = true;
     el.videoProgressPanel.hidden = false;
@@ -764,7 +864,9 @@
   }
 
   // --------------------------------------------------------------------------
-  // Video Playback Loop
+  // Decoupled Video Playback Loops:
+  //   1. requestVideoFrameCallback (or rAF fallback) for frame presentation & async worker submit
+  //   2. Lightweight requestAnimationFrame for timeline scrubber & clock UI only
   // --------------------------------------------------------------------------
   function syncVideoPlayIcon() {
     const playing = !el.sourceVideo.paused && !el.sourceVideo.ended;
@@ -773,21 +875,48 @@
   }
 
   function startVideoPreviewLoop() {
-    if (state.videoRafId) cancelAnimationFrame(state.videoRafId);
-    const tick = () => {
+    stopVideoPlaybackLoops();
+
+    // Loop 1: Lightweight UI clock + scrubber sync (zero canvas/pixel work)
+    const uiTick = () => {
       if (state.mediaType !== "video") return;
-      renderCurrentVideoFrame(false);
       const dur = el.sourceVideo.duration || 1;
       const cur = el.sourceVideo.currentTime || 0;
       el.videoScrubber.value = String((cur / dur) * 100);
       el.videoTimeDisplay.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
       if (!el.sourceVideo.paused && !el.sourceVideo.ended) {
-        state.videoRafId = requestAnimationFrame(tick);
+        state.videoUiRafId = requestAnimationFrame(uiTick);
       } else {
+        state.videoUiRafId = null;
         syncVideoPlayIcon();
       }
     };
-    state.videoRafId = requestAnimationFrame(tick);
+    state.videoUiRafId = requestAnimationFrame(uiTick);
+
+    // Loop 2: Presentation-driven frame notifications (requestVideoFrameCallback preferred)
+    if (typeof el.sourceVideo.requestVideoFrameCallback === "function") {
+      const onVideoFrame = (_now, metadata) => {
+        if (state.mediaType !== "video") return;
+        renderCurrentVideoFrame(false, metadata ? metadata.mediaTime : null);
+        if (!el.sourceVideo.paused && !el.sourceVideo.ended) {
+          state.videoVfcHandle = el.sourceVideo.requestVideoFrameCallback(onVideoFrame);
+        } else {
+          state.videoVfcHandle = null;
+        }
+      };
+      state.videoVfcHandle = el.sourceVideo.requestVideoFrameCallback(onVideoFrame);
+    } else {
+      const onFallbackFrame = () => {
+        if (state.mediaType !== "video") return;
+        renderCurrentVideoFrame(false);
+        if (!el.sourceVideo.paused && !el.sourceVideo.ended) {
+          state.videoRafId = requestAnimationFrame(onFallbackFrame);
+        } else {
+          state.videoRafId = null;
+        }
+      };
+      state.videoRafId = requestAnimationFrame(onFallbackFrame);
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -900,6 +1029,10 @@
       const cx = ((e.clientX - rect.left) / rect.width) * state.width;
       const cy = ((e.clientY - rect.top) / rect.height) * state.height;
 
+      // Ensure originalCanvas has the live frame when picking in Clean-only mode on video
+      if (state.mediaType === "video" && el.sourceVideo.readyState >= 2) {
+        blitVideoToCanvas(el.originalCanvas, state.width, state.height);
+      }
       const origCtx = el.originalCanvas.getContext("2d", { willReadFrequently: true });
       const hit = window.WatermarkEngine.detectSparkleNearPoint(
         origCtx,
@@ -984,7 +1117,7 @@
         state.options.preset = btn.dataset.maskPreset;
         state.manualPickedGeo = null;
         state.imageDetectedRegions = null;
-        if (state.videoTracker) state.videoTracker.reset();
+        if (state.videoPreview) state.videoPreview.reset();
         el.presetButtons.forEach((b) =>
           b.classList.toggle("is-active", b.dataset.maskPreset === state.options.preset)
         );
@@ -1003,7 +1136,10 @@
         state.options.preset = "custom";
         state.manualPickedGeo = null;
         state.imageDetectedRegions = null;
-        if (state.videoTracker) state.videoTracker.reset();
+        if (state.videoPreview) {
+          state.videoPreview.syncCustomMasks();
+          state.videoPreview.reset();
+        }
         el.presetButtons.forEach((b) =>
           b.classList.toggle("is-active", b.dataset.maskPreset === "custom")
         );
@@ -1084,6 +1220,9 @@
     el.videoScrubber.addEventListener("input", () => {
       const dur = el.sourceVideo.duration || 0;
       if (!dur) return;
+      if (state.videoPreview) {
+        state.videoPreview.invalidate(true);
+      }
       el.sourceVideo.currentTime = (Number(el.videoScrubber.value) / 100) * dur;
       el.videoTimeDisplay.textContent = `${formatTime(el.sourceVideo.currentTime)} / ${formatTime(dur)}`;
     });

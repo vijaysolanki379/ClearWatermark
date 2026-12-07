@@ -8,6 +8,26 @@
 (function () {
   "use strict";
 
+  const GLOBAL_SCOPE =
+    typeof window !== "undefined"
+      ? window
+      : typeof self !== "undefined"
+        ? self
+        : globalThis;
+
+  function createCanvasSurface(w, h) {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      return c;
+    }
+    if (typeof OffscreenCanvas !== "undefined") {
+      return new OffscreenCanvas(w, h);
+    }
+    throw new Error("Canvas surface unavailable in this runtime.");
+  }
+
   const SCENE_SIG_W = 16;
   const SCENE_SIG_H = 9;
   const SCENE_SIG_LEN = SCENE_SIG_W * SCENE_SIG_H;
@@ -86,7 +106,7 @@
    *  - Controlled backoff on clean frames (6 -> 12 -> 18 frames) that resets immediately on scene cut
    */
   function createVideoTracker(trackerOptions = {}) {
-    const periodicFullScanInterval = Number.isFinite(trackerOptions.periodicFullScanInterval)
+    let periodicFullScanInterval = Number.isFinite(trackerOptions.periodicFullScanInterval)
       ? Math.max(4, trackerOptions.periodicFullScanInterval)
       : PERIODIC_FULL_SCAN_INTERVAL;
     const trackSearchRadius = Number.isFinite(trackerOptions.trackSearchRadius)
@@ -107,10 +127,9 @@
 
     function ensureSigCtx() {
       if (!sigCanvas) {
-        sigCanvas = document.createElement("canvas");
-        sigCanvas.width = SCENE_SIG_W;
-        sigCanvas.height = SCENE_SIG_H;
+        sigCanvas = createCanvasSurface(SCENE_SIG_W, SCENE_SIG_H);
         sigCtx = sigCanvas.getContext("2d", { willReadFrequently: true });
+        sigCtx.imageSmoothingEnabled = false;
       }
       return sigCtx;
     }
@@ -144,7 +163,7 @@
       const isManual = Boolean(options.isManualLock);
 
       if (isManual || !isAuto) {
-        return window.WatermarkEngine.removeWatermarkFromContext(ctx, w, h, {
+        return GLOBAL_SCOPE.WatermarkEngine.removeWatermarkFromContext(ctx, w, h, {
           ...options,
           singlePass: true,
         });
@@ -170,7 +189,7 @@
         framesSinceScan++;
         framesSinceFullScan++;
         return {
-          ...window.WatermarkEngine.resolveGeometry(w, h, options),
+          ...GLOBAL_SCOPE.WatermarkEngine.resolveGeometry(w, h, options),
           detectedAlpha: 0,
           detected: false,
           restored: false,
@@ -197,7 +216,7 @@
         frameOpts.lockedRegions = lockedRegions;
       }
 
-      const res = window.WatermarkEngine.removeWatermarkFromContext(ctx, w, h, frameOpts);
+      const res = GLOBAL_SCOPE.WatermarkEngine.removeWatermarkFromContext(ctx, w, h, frameOpts);
 
       const validRegions = Array.isArray(res && res.regions)
         ? res.regions.filter(
@@ -230,6 +249,16 @@
       }
 
       return { ...res, sceneCut, fullFrameScan: didFullFrame };
+    }
+
+    function setPeriodicFullScanInterval(interval) {
+      if (Number.isFinite(interval)) {
+        periodicFullScanInterval = Math.max(4, Math.round(interval));
+      }
+    }
+
+    function getPeriodicFullScanInterval() {
+      return periodicFullScanInterval;
     }
 
     function setLockedRegions(regions) {
@@ -275,6 +304,8 @@
 
     return {
       processFrame,
+      setPeriodicFullScanInterval,
+      getPeriodicFullScanInterval,
       setLockedRegions,
       getLockedRegions,
       setLockedGeometry,
@@ -304,7 +335,643 @@
     if (tracker) {
       return tracker.processFrame(ctx, w, h, options, forceRedetect);
     }
-    return window.WatermarkEngine.removeWatermarkFromContext(ctx, w, h, options);
+    return GLOBAL_SCOPE.WatermarkEngine.removeWatermarkFromContext(ctx, w, h, options);
+  }
+
+  function supportsWorkerPreview() {
+    return (
+      typeof Worker === "function" &&
+      typeof OffscreenCanvas === "function" &&
+      typeof createImageBitmap === "function"
+    );
+  }
+
+  /**
+   * Decoupled asynchronous video preview processor with:
+   *  - Dedicated Web Worker + OffscreenCanvas + transferable ImageBitmap execution
+   *  - Automatic adaptive main-thread fallback when Worker/OffscreenCanvas are unavailable or error
+   *  - Strict latest-frame-only processing queue (<= 1 active task, <= 1 newest pending slot)
+   *  - Sequence number + sessionId + timestamp gating (never applies stale or out-of-order results)
+   *  - Adaptive preview pacing driven by resolution, EWMA worker duration, FPS, confidence & cores
+   */
+  function createVideoPreviewScheduler(config = {}) {
+    const workerUrl = config.workerUrl || "./js/video-worker.js?v=7";
+    const onResult = typeof config.onResult === "function" ? config.onResult : () => {};
+    const useWorker =
+      config.forceFallback ? false : config.customWorkerFactory ? true : supportsWorkerPreview();
+
+    let worker = null;
+    let workerReady = false;
+    let workerFailed = false;
+    let fallbackTracker = null;
+    let fallbackCanvas = null;
+    let fallbackCtx = null;
+    let fallbackTimer = null;
+    let throttleTimer = null;
+
+    let sessionId = 1;
+    let nextSeq = 1;
+    let lastAppliedSeq = 0;
+    let inFlight = false;
+    let activeRequest = null;
+    let pendingRequest = null; // Strictly <= 1 newest pending request (latest-frame-only)
+    let captureFailures = 0;
+    let lastDispatchAt = 0;
+    let lastFrameMediaTime = -1;
+    let estimatedFps = 30;
+    let lastLockedRegions = [];
+    let lastConfidence = 0;
+
+    // EWMA adaptive performance tracking
+    let avgTrackedMs = 6;
+    let avgFullScanMs = 90;
+    let lastWidth = 0;
+    let lastHeight = 0;
+
+    const stats = {
+      mode: useWorker ? "worker" : "fallback",
+      submittedFrames: 0,
+      completedFrames: 0,
+      droppedPending: 0,
+      discardedStale: 0,
+      avgWorkerMs: 0,
+      maxWorkerMs: 0,
+      avgMainDispatchMs: 0,
+      maxMainDispatchMs: 0,
+      adaptiveIntervalMs: 0,
+      periodicFullScanInterval: PERIODIC_FULL_SCAN_INTERVAL,
+    };
+
+    function getHardwareCores() {
+      if (typeof navigator !== "undefined" && Number.isFinite(navigator.hardwareConcurrency)) {
+        return navigator.hardwareConcurrency;
+      }
+      return 4;
+    }
+
+    /**
+     * Compute adaptive preview dispatch interval (ms) & periodic full-frame verification
+     * interval (frames) based on video resolution, measured worker latency, playback FPS,
+     * detection confidence, and device core count.
+     */
+    function computeAdaptiveBudget(w, h) {
+      const pixels = w * h;
+      const cores = getHardwareCores();
+      const slowDeviceFactor = cores <= 2 ? 1.65 : cores <= 4 ? 1.2 : 1.0;
+
+      // Resolution tier baseline
+      let resPeriodic = 24;
+      let resMinInterval = 0;
+      if (pixels >= 3840 * 2000) {
+        // 4K UHD
+        resPeriodic = 72;
+        resMinInterval = 28;
+      } else if (pixels >= 2560 * 1400) {
+        // 1440p QHD
+        resPeriodic = 54;
+        resMinInterval = 18;
+      } else if (pixels >= 1920 * 1000) {
+        // 1080p FHD
+        resPeriodic = 38;
+        resMinInterval = 8;
+      }
+
+      // Scale periodic full-frame verification with measured full-scan latency & confidence
+      const fullScanFactor = avgFullScanMs > 240 ? 1.75 : avgFullScanMs > 120 ? 1.35 : 1.0;
+      const confBoost = lastConfidence >= 0.80 && lastLockedRegions.length > 0 ? 1.25 : 0.85;
+      const fpsScale = estimatedFps > 45 ? 1.5 : 1.0;
+      const periodicInterval = Math.max(
+        18,
+        Math.min(120, Math.round(resPeriodic * fullScanFactor * confBoost * fpsScale * slowDeviceFactor))
+      );
+
+      // Adaptive dispatch spacing: fast devices / fast tracked frames run near full FPS;
+      // slower devices / heavy fallback mode pace automatically to protect main-thread smoothness.
+      const effectiveCost = stats.mode === "fallback" ? avgTrackedMs * 3.0 + 18 : avgTrackedMs * 1.15;
+      const intervalMs = Math.max(resMinInterval, Math.min(250, Math.round(effectiveCost * slowDeviceFactor)));
+
+      stats.adaptiveIntervalMs = intervalMs;
+      stats.periodicFullScanInterval = periodicInterval;
+      return { intervalMs, periodicInterval };
+    }
+
+    function serializeOptionsForWorker(options, manualPickedGeo) {
+      const clean = {
+        preset: options.preset || "auto",
+        offsetX: Number.isFinite(options.offsetX) ? options.offsetX : 0,
+        offsetY: Number.isFinite(options.offsetY) ? options.offsetY : 0,
+        scale: Number.isFinite(options.scale) ? options.scale : 1.0,
+        alphaGain: Number.isFinite(options.alphaGain) ? options.alphaGain : 1.0,
+        watermarkValue: Number.isFinite(options.watermarkValue) ? options.watermarkValue : 255,
+      };
+      if (manualPickedGeo) {
+        clean.manualGeometry = {
+          x: manualPickedGeo.x,
+          y: manualPickedGeo.y,
+          width: manualPickedGeo.width,
+          height: manualPickedGeo.height,
+          baseSize: manualPickedGeo.baseSize || manualPickedGeo.width,
+          defaultMargin: manualPickedGeo.defaultMargin || 0,
+        };
+      }
+      return clean;
+    }
+
+    function hydrateRegionsForMain(rawRegions) {
+      if (!Array.isArray(rawRegions)) return [];
+      return rawRegions.map((r) => ({
+        ...r,
+        mask: GLOBAL_SCOPE.WatermarkEngine.getResizedSquareMask(r.width || r.baseSize || 48),
+      }));
+    }
+
+    function recordTiming(workerMs, fullFrameScan) {
+      stats.completedFrames++;
+      if (workerMs > stats.maxWorkerMs) stats.maxWorkerMs = workerMs;
+      stats.avgWorkerMs =
+        stats.completedFrames === 1
+          ? workerMs
+          : stats.avgWorkerMs * 0.8 + workerMs * 0.2;
+      if (fullFrameScan) {
+        avgFullScanMs = avgFullScanMs * 0.65 + workerMs * 0.35;
+      } else {
+        avgTrackedMs = avgTrackedMs * 0.75 + workerMs * 0.25;
+      }
+    }
+
+    function switchToFallback() {
+      workerFailed = true;
+      workerReady = false;
+      stats.mode = "fallback";
+      if (worker) {
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        worker = null;
+      }
+      if (!fallbackTracker) {
+        fallbackTracker = createVideoTracker();
+      }
+    }
+
+    function handleWorkerMessage(evt) {
+      const msg = evt.data;
+      if (!msg || !msg.type) return;
+
+      if (msg.type === "ready") {
+        workerReady = true;
+        flushPending();
+        return;
+      }
+
+      if (msg.type === "error") {
+        const recoverReq = !pendingRequest && activeRequest && activeRequest.sessionId === sessionId ? activeRequest : null;
+        activeRequest = null;
+        switchToFallback();
+        inFlight = false;
+        if (recoverReq) pendingRequest = recoverReq;
+        flushPending();
+        return;
+      }
+
+      if (msg.type === "frameError" || msg.type === "frameDiscarded") {
+        if (msg.type === "frameDiscarded") stats.discardedStale++;
+        activeRequest = null;
+        inFlight = false;
+        flushPending();
+        return;
+      }
+
+      if (msg.type === "frameResult") {
+        activeRequest = null;
+        inFlight = false;
+        const stale = msg.sessionId !== sessionId || msg.seq < lastAppliedSeq;
+        if (stale) {
+          stats.discardedStale++;
+          if (msg.bitmap && typeof msg.bitmap.close === "function") {
+            msg.bitmap.close();
+          }
+          flushPending();
+          return;
+        }
+
+        lastAppliedSeq = msg.seq;
+        recordTiming(msg.workerMs || 0, Boolean(msg.fullFrameScan));
+        lastConfidence = msg.confidence || 0;
+        lastLockedRegions = msg.restored && Array.isArray(msg.regions) ? msg.regions : [];
+
+        const result = {
+          ...msg,
+          width: msg.regionWidth || msg.width,
+          height: msg.regionHeight || msg.height,
+          frameWidth: msg.width,
+          frameHeight: msg.height,
+        };
+
+        try {
+          onResult(result);
+        } finally {
+          // Guarantee ImageBitmap cleanup even if callback did not close it
+          if (msg.bitmap && typeof msg.bitmap.close === "function") {
+            try {
+              msg.bitmap.close();
+            } catch {
+              // already closed
+            }
+          }
+        }
+
+        flushPending();
+      }
+    }
+
+    function initWorker() {
+      if (!useWorker || workerFailed || worker) return;
+      try {
+        worker = config.customWorkerFactory
+          ? config.customWorkerFactory(workerUrl)
+          : new Worker(workerUrl);
+        worker.onmessage = handleWorkerMessage;
+        worker.onerror = () => {
+          const recoverReq = !pendingRequest && activeRequest && activeRequest.sessionId === sessionId ? activeRequest : null;
+          activeRequest = null;
+          switchToFallback();
+          inFlight = false;
+          if (recoverReq) pendingRequest = recoverReq;
+          flushPending();
+        };
+        const masks =
+          GLOBAL_SCOPE.WatermarkEngine &&
+          typeof GLOBAL_SCOPE.WatermarkEngine.exportMasksForWorker === "function"
+            ? GLOBAL_SCOPE.WatermarkEngine.exportMasksForWorker()
+            : null;
+        worker.postMessage({ type: "init", masks });
+      } catch {
+        switchToFallback();
+      }
+    }
+
+    function dispatchFallback(req) {
+      const reqSession = req.sessionId;
+      const reqSeq = req.seq;
+      const runNow = () => {
+        fallbackTimer = null;
+        if (reqSession !== sessionId || reqSeq < lastAppliedSeq) {
+          stats.discardedStale++;
+          inFlight = false;
+          flushPending();
+          return;
+        }
+
+        const source = req.sourceVideo;
+        if (!source || (typeof source.readyState === "number" && source.readyState < 2)) {
+          inFlight = false;
+          flushPending();
+          return;
+        }
+
+        const w = source.videoWidth || source.width;
+        const h = source.videoHeight || source.height;
+        if (!w || !h) {
+          activeRequest = null;
+          inFlight = false;
+          flushPending();
+          return;
+        }
+        lastWidth = w;
+        lastHeight = h;
+
+        if (!fallbackTracker) fallbackTracker = createVideoTracker();
+        const budget = computeAdaptiveBudget(w, h);
+        fallbackTracker.setPeriodicFullScanInterval(budget.periodicInterval);
+
+        if (!fallbackCanvas) {
+          fallbackCanvas = createCanvasSurface(w, h);
+          fallbackCtx = fallbackCanvas.getContext("2d", { willReadFrequently: true });
+        } else if (fallbackCanvas.width !== w || fallbackCanvas.height !== h) {
+          fallbackCanvas.width = w;
+          fallbackCanvas.height = h;
+        }
+
+        const t0 = performance.now();
+        fallbackCtx.drawImage(source, 0, 0, w, h);
+        const frameOpts = { ...req.options };
+        if (req.manualPickedGeo) {
+          frameOpts.lockedGeometry = req.manualPickedGeo;
+          frameOpts.isManualLock = true;
+        }
+        const res = fallbackTracker.processFrame(fallbackCtx, w, h, frameOpts, req.forceRedetect);
+        const elapsed = performance.now() - t0;
+
+        activeRequest = null;
+        inFlight = false;
+        if (reqSession !== sessionId || reqSeq < lastAppliedSeq) {
+          stats.discardedStale++;
+          flushPending();
+          return;
+        }
+
+        lastAppliedSeq = reqSeq;
+        recordTiming(elapsed, Boolean(res && res.fullFrameScan));
+        lastConfidence = (res && res.confidence) || 0;
+        lastLockedRegions = res && res.restored && Array.isArray(res.regions) ? res.regions : [];
+
+        onResult({
+          ...res,
+          sessionId: reqSession,
+          seq: reqSeq,
+          timestamp: req.timestamp,
+          frameWidth: w,
+          frameHeight: h,
+          workerMs: elapsed,
+          fallbackCanvas: res && res.restored ? fallbackCanvas : null,
+        });
+
+        flushPending();
+      };
+
+      // Yield to browser paint/playback via macrotask so UI remains responsive in fallback mode
+      fallbackTimer = setTimeout(runNow, req.forceRedetect ? 0 : 4);
+    }
+
+    function dispatchToWorker(req) {
+      const dispatchStart = performance.now();
+      const source = req.sourceVideo;
+      if (!source || (typeof source.readyState === "number" && source.readyState < 2)) {
+        inFlight = false;
+        return;
+      }
+
+      const w = source.videoWidth || source.width;
+      const h = source.videoHeight || source.height;
+      if (!w || !h) {
+        inFlight = false;
+        return;
+      }
+      lastWidth = w;
+      lastHeight = h;
+
+      const budget = computeAdaptiveBudget(w, h);
+      const captureFn = config.captureBitmap || ((src) => createImageBitmap(src));
+
+      Promise.resolve()
+        .then(() => captureFn(source))
+        .then((bitmap) => {
+          captureFailures = 0;
+          const dispatchMs = performance.now() - dispatchStart;
+          if (dispatchMs > stats.maxMainDispatchMs) stats.maxMainDispatchMs = dispatchMs;
+          stats.avgMainDispatchMs =
+            stats.submittedFrames <= 1
+              ? dispatchMs
+              : stats.avgMainDispatchMs * 0.8 + dispatchMs * 0.2;
+
+          if (!worker || workerFailed || req.sessionId !== sessionId) {
+            if (bitmap && typeof bitmap.close === "function") bitmap.close();
+            if (req.sessionId !== sessionId) stats.discardedStale++;
+            activeRequest = null;
+            inFlight = false;
+            flushPending();
+            return;
+          }
+
+          worker.postMessage(
+            {
+              type: "processFrame",
+              sessionId: req.sessionId,
+              seq: req.seq,
+              timestamp: req.timestamp,
+              width: w,
+              height: h,
+              bitmap,
+              options: serializeOptionsForWorker(req.options, req.manualPickedGeo),
+              forceRedetect: req.forceRedetect,
+              periodicInterval: budget.periodicInterval,
+            },
+            bitmap ? [bitmap] : []
+          );
+        })
+        .catch(() => {
+          captureFailures++;
+          activeRequest = null;
+          inFlight = false;
+          if (captureFailures >= 2) {
+            switchToFallback();
+            if (!pendingRequest && req.sessionId === sessionId) {
+              pendingRequest = req;
+            }
+          }
+          flushPending();
+        });
+    }
+
+    function startRequest(req) {
+      if (throttleTimer) {
+        clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
+      inFlight = true;
+      activeRequest = req;
+      lastDispatchAt = performance.now();
+      stats.submittedFrames++;
+
+      if (useWorker && !workerFailed) {
+        if (!worker) initWorker();
+        if (!workerFailed && worker) {
+          dispatchToWorker(req);
+          return;
+        }
+      }
+      dispatchFallback(req);
+    }
+
+    function flushPending() {
+      if (inFlight || !pendingRequest) return;
+      if (useWorker && !workerFailed && !workerReady) return;
+
+      const req = pendingRequest;
+      pendingRequest = null;
+
+      if (req.sessionId !== sessionId) {
+        stats.discardedStale++;
+        return;
+      }
+
+      startRequest(req);
+    }
+
+    /**
+     * Submit a newly presented video frame to the latest-frame-only scheduler.
+     * Never blocks the caller. Drops obsolete queued frames cleanly.
+     */
+    function submitFrame(sourceVideo, options, manualPickedGeo = null, forceRedetect = false, mediaTime = null) {
+      if (!sourceVideo) return false;
+      const w = sourceVideo.videoWidth || sourceVideo.width || 0;
+      const h = sourceVideo.videoHeight || sourceVideo.height || 0;
+      if (!w || !h) return false;
+
+      const ts = Number.isFinite(mediaTime) ? mediaTime : sourceVideo.currentTime || 0;
+      if (lastFrameMediaTime >= 0 && ts > lastFrameMediaTime) {
+        const dt = ts - lastFrameMediaTime;
+        if (dt > 0.005 && dt < 0.25) {
+          const instFps = 1 / dt;
+          estimatedFps = estimatedFps * 0.8 + instFps * 0.2;
+        }
+      }
+      lastFrameMediaTime = ts;
+
+      // Adaptive pacing during normal playback (never throttles forceRedetect/seek/pause frames)
+      if (!forceRedetect && lastWidth === w && lastHeight === h) {
+        const { intervalMs } = computeAdaptiveBudget(w, h);
+        const elapsedSinceDispatch = performance.now() - lastDispatchAt;
+        if (inFlight || elapsedSinceDispatch < intervalMs) {
+          if (pendingRequest) {
+            stats.droppedPending++;
+          }
+          pendingRequest = {
+            sessionId,
+            seq: nextSeq++,
+            timestamp: ts,
+            sourceVideo,
+            options: { ...options },
+            manualPickedGeo: manualPickedGeo ? { ...manualPickedGeo } : null,
+            forceRedetect: Boolean(forceRedetect || (pendingRequest && pendingRequest.forceRedetect)),
+          };
+          if (!inFlight && !throttleTimer) {
+            const delay = Math.max(1, Math.round(intervalMs - elapsedSinceDispatch));
+            throttleTimer = setTimeout(() => {
+              throttleTimer = null;
+              flushPending();
+            }, delay);
+          }
+          return false;
+        }
+      }
+
+      const req = {
+        sessionId,
+        seq: nextSeq++,
+        timestamp: ts,
+        sourceVideo,
+        options: { ...options },
+        manualPickedGeo: manualPickedGeo ? { ...manualPickedGeo } : null,
+        forceRedetect: Boolean(forceRedetect),
+      };
+
+      if (inFlight || (useWorker && !workerFailed && !workerReady)) {
+        if (pendingRequest) {
+          stats.droppedPending++;
+        }
+        pendingRequest = req;
+        if (useWorker && !workerFailed && !worker) initWorker();
+        return false;
+      }
+
+      startRequest(req);
+      return true;
+    }
+
+    function syncCustomMasks() {
+      if (worker && !workerFailed) {
+        const masks =
+          GLOBAL_SCOPE.WatermarkEngine &&
+          typeof GLOBAL_SCOPE.WatermarkEngine.exportMasksForWorker === "function"
+            ? GLOBAL_SCOPE.WatermarkEngine.exportMasksForWorker()
+            : null;
+        worker.postMessage({ type: "syncMasks", masks });
+      }
+      if (fallbackTracker) fallbackTracker.reset();
+    }
+
+    /**
+     * Invalidate in-flight and pending preview work (called on seek, preset change, pause/reset).
+     */
+    function invalidate(resetTracker = true) {
+      sessionId++;
+      lastAppliedSeq = 0;
+      if (pendingRequest) {
+        stats.droppedPending++;
+        pendingRequest = null;
+      }
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+        activeRequest = null;
+        inFlight = false;
+      }
+      if (throttleTimer) {
+        clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
+      if (resetTracker) {
+        lastLockedRegions = [];
+        lastConfidence = 0;
+        lastFrameMediaTime = -1;
+        if (worker && !workerFailed) {
+          worker.postMessage({ type: "reset", sessionId });
+        }
+        if (fallbackTracker) fallbackTracker.reset();
+      }
+    }
+
+    function getLockedRegions() {
+      return hydrateRegionsForMain(lastLockedRegions);
+    }
+
+    function getLockedGeometry() {
+      const list = getLockedRegions();
+      return list.length > 0 ? list[0] : null;
+    }
+
+    function getStats() {
+      return {
+        ...stats,
+        inFlight,
+        hasPending: Boolean(pendingRequest),
+        estimatedFps: Math.round(estimatedFps),
+        lockedRegionCount: lastLockedRegions.length,
+      };
+    }
+
+    function dispose() {
+      invalidate(true);
+      if (worker) {
+        try {
+          worker.postMessage({ type: "release", sessionId });
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        worker = null;
+      }
+      workerReady = false;
+      if (fallbackTracker) {
+        fallbackTracker.release();
+        fallbackTracker = null;
+      }
+      if (fallbackCanvas) {
+        fallbackCanvas.width = 0;
+        fallbackCanvas.height = 0;
+        fallbackCanvas = null;
+        fallbackCtx = null;
+      }
+      inFlight = false;
+    }
+
+    // Eagerly spin up worker on creation so masks are hydrated before first playback frame
+    if (useWorker) initWorker();
+
+    return {
+      submitFrame,
+      syncCustomMasks,
+      invalidate,
+      reset: () => invalidate(true),
+      getLockedRegions,
+      getLockedGeometry,
+      getStats,
+      dispose,
+    };
   }
 
   /**
@@ -603,10 +1270,12 @@
     };
   }
 
-  window.VideoEngine = {
+  GLOBAL_SCOPE.VideoEngine = {
     supportsMediaRecorder,
+    supportsWorkerPreview,
     pickSupportedMimeType,
     createVideoTracker,
+    createVideoPreviewScheduler,
     renderCleanVideoFrame,
     exportCleanVideo,
   };

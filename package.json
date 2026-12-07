@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:benchmark": "node tests/benchmark-watermark.mjs"
+    "test:benchmark": "node tests/benchmark-watermark.mjs",
+    "test:video-playback": "node tests/benchmark-video-playback.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

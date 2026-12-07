@@ -23,6 +23,26 @@
 (function () {
   "use strict";
 
+  const GLOBAL_SCOPE =
+    typeof window !== "undefined"
+      ? window
+      : typeof self !== "undefined"
+        ? self
+        : globalThis;
+
+  function createCanvasSurface(w, h) {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      return c;
+    }
+    if (typeof OffscreenCanvas !== "undefined") {
+      return new OffscreenCanvas(w, h);
+    }
+    throw new Error("Canvas surface unavailable in this runtime.");
+  }
+
   const MASK_PATHS = {
     48: "./assets/masks/bg_48.png?v=2",
     96: "./assets/masks/bg_96.png?v=2",
@@ -132,7 +152,7 @@
 
   function getCoarseCanvas(w, h) {
     if (!scratchPool.coarseCanvas) {
-      scratchPool.coarseCanvas = document.createElement("canvas");
+      scratchPool.coarseCanvas = createCanvasSurface(w, h);
       scratchPool.coarseCtx = scratchPool.coarseCanvas.getContext("2d", {
         willReadFrequently: true,
       });
@@ -249,9 +269,7 @@
   function extractAlphaMapFromImage(img, cacheKey) {
     const w = img.naturalWidth || img.width;
     const h = img.naturalHeight || img.height;
-    const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
+    const canvas = createCanvasSurface(w, h);
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     ctx.drawImage(img, 0, 0);
     const pixels = ctx.getImageData(0, 0, w, h).data;
@@ -299,6 +317,34 @@
 
   function loadMaskAsset(size) {
     if (maskCache[size]) return Promise.resolve(maskCache[size]);
+    if (typeof Image === "undefined") {
+      // Dedicated Web Worker path: fetch PNG + createImageBitmap, with procedural fallback
+      if (typeof fetch === "function" && typeof createImageBitmap === "function") {
+        const assetUrl = MASK_PATHS[size].replace(/^\.\//, "../");
+        return fetch(assetUrl)
+          .then((resp) => (resp.ok ? resp.blob() : Promise.reject(new Error("Mask fetch failed"))))
+          .then((blob) => createImageBitmap(blob))
+          .then((bmp) => {
+            try {
+              const parsed = extractAlphaMapFromImage(bmp, `asset_${size}`);
+              maskCache[size] = parsed;
+              clearDerivedCaches();
+              return parsed;
+            } finally {
+              if (bmp && typeof bmp.close === "function") bmp.close();
+            }
+          })
+          .catch(() => {
+            const fallback = buildProceduralMask(size);
+            maskCache[size] = fallback;
+            return fallback;
+          });
+      }
+      const fallback = buildProceduralMask(size);
+      maskCache[size] = fallback;
+      return Promise.resolve(fallback);
+    }
+
     return new Promise((resolve) => {
       const img = new Image();
       img.crossOrigin = "anonymous";
@@ -321,6 +367,58 @@
       };
       img.src = MASK_PATHS[size];
     });
+  }
+
+  function exportMasksForWorker() {
+    const serialize = (m) =>
+      m
+        ? {
+            width: m.width,
+            height: m.height,
+            alphaMap: new Float32Array(m.alphaMap),
+            peak: m.peak,
+            source: m.source,
+            cacheKey: m.cacheKey,
+            version: m.version || 0,
+            name: m.name || "",
+          }
+        : null;
+    return {
+      48: serialize(maskCache[48]),
+      96: serialize(maskCache[96]),
+      custom: serialize(maskCache.custom),
+      customMaskVersion,
+    };
+  }
+
+  function setPreloadedMasks(payload) {
+    if (!payload) return;
+    const hydrate = (raw) =>
+      raw && raw.alphaMap
+        ? {
+            width: raw.width,
+            height: raw.height,
+            alphaMap:
+              raw.alphaMap instanceof Float32Array
+                ? raw.alphaMap
+                : new Float32Array(raw.alphaMap),
+            peak: raw.peak || BASE_MASK_PEAK,
+            source: raw.source || "asset",
+            cacheKey: raw.cacheKey || `hydrated_${raw.width}`,
+            version: raw.version || 0,
+            name: raw.name || "",
+          }
+        : null;
+
+    if (payload[48]) maskCache[48] = hydrate(payload[48]);
+    if (payload[96]) maskCache[96] = hydrate(payload[96]);
+    if ("custom" in payload) {
+      maskCache.custom = hydrate(payload.custom);
+      if (Number.isFinite(payload.customMaskVersion)) {
+        customMaskVersion = payload.customMaskVersion;
+      }
+    }
+    clearDerivedCaches();
   }
 
   async function preloadMasks() {
@@ -2357,11 +2455,14 @@
     return geo;
   }
 
-  window.WatermarkEngine = {
+  GLOBAL_SCOPE.WatermarkEngine = {
     preloadMasks,
+    exportMasksForWorker,
+    setPreloadedMasks,
     loadCustomMaskFile,
     hasCustomMask,
     getCustomMaskVersion,
+    getResizedSquareMask,
     configure,
     getConfig,
     releaseBuffers,
