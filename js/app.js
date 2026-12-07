@@ -24,10 +24,13 @@
     reticleTimer: null,
     videoRafId: null,
     activeVideoExport: null,
-    videoDetectedGeo: null,
+    videoTracker: null,
+    lastVideoTime: -1,
+    imageDetectedRegions: null,
+    imageCacheKey: "",
+    imageRenderDirty: true,
     manualPickedGeo: null,
     pickMode: false,
-    videoFrameCounter: 0,
     options: {
       preset: "auto",
       offsetX: 0,
@@ -143,6 +146,40 @@
     return name.replace(/\.[^.]+$/, "") || "clearwatermark-export";
   }
 
+  function formatDetectionStatus(geo, isVideo = false) {
+    if (!geo) return isVideo ? "Clean frame" : "No watermark detected";
+    const restoredRegions = Array.isArray(geo.regions)
+      ? geo.regions.filter((r) => r && r.restored)
+      : geo.restored
+        ? [geo]
+        : [];
+
+    if (geo.status === "skipped_low_confidence" && restoredRegions.length === 0) {
+      return "Restoration skipped (low confidence)";
+    }
+    if (!geo.detected || restoredRegions.length === 0) {
+      return isVideo ? "Clean frame" : "No watermark detected";
+    }
+
+    if (restoredRegions.length > 1) {
+      const highCount = restoredRegions.filter((r) => r.status === "high_confidence_restored").length;
+      const tier = highCount === restoredRegions.length ? "High-confidence" : "Validated";
+      return `${restoredRegions.length} watermarks restored · ${tier}`;
+    }
+
+    const r = restoredRegions[0];
+    const alphaPct = Math.round((r.detectedAlpha || 0) * 100);
+    const dimLabel = `${r.width}×${r.height}`;
+
+    if (r.status === "high_confidence_restored") {
+      return `High-confidence · ${dimLabel} · ${alphaPct}% alpha`;
+    }
+    if (r.status === "low_confidence_restored" || r.alphaSource === "fallback") {
+      return `Low-confidence · ${dimLabel} · est. ${alphaPct}%`;
+    }
+    return `Watermark detected · ${dimLabel} · ${alphaPct}% alpha`;
+  }
+
   function populateFormatSelect(mediaType) {
     el.exportFormatSelect.innerHTML = "";
     if (mediaType === "video") {
@@ -192,6 +229,17 @@
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
+  function releaseSourceImageBuffer() {
+    if (state.sourceImage) {
+      state.sourceImage.width = 0;
+      state.sourceImage.height = 0;
+      state.sourceImage = null;
+    }
+    state.imageDetectedRegions = null;
+    state.imageCacheKey = "";
+    state.imageRenderDirty = true;
+  }
+
   function resetToUploadView() {
     if (state.activeVideoExport) {
       state.activeVideoExport.abort();
@@ -201,7 +249,14 @@
       cancelAnimationFrame(state.videoRafId);
       state.videoRafId = null;
     }
+    if (state.videoTracker) {
+      state.videoTracker.release();
+      state.videoTracker = null;
+    }
     if (state.sourceVideoUrl) {
+      el.sourceVideo.onloadedmetadata = null;
+      el.sourceVideo.onseeked = null;
+      el.sourceVideo.onerror = null;
       el.sourceVideo.pause();
       el.sourceVideo.removeAttribute("src");
       el.sourceVideo.load();
@@ -209,9 +264,17 @@
       state.sourceVideoUrl = null;
     }
 
+    releaseSourceImageBuffer();
+    el.originalCanvas.width = 0;
+    el.originalCanvas.height = 0;
+    el.previewCanvas.width = 0;
+    el.previewCanvas.height = 0;
+    if (window.WatermarkEngine && typeof window.WatermarkEngine.releaseBuffers === "function") {
+      window.WatermarkEngine.releaseBuffers();
+    }
+
     state.mediaType = null;
-    state.sourceImage = null;
-    state.videoDetectedGeo = null;
+    state.lastVideoTime = -1;
     state.manualPickedGeo = null;
     state.pickMode = false;
     state.cornerZoom = false;
@@ -251,41 +314,86 @@
     }, 1100);
   }
 
-  function renderCurrentImage() {
+  function buildImageDetectionKey() {
+    const customVer = window.WatermarkEngine.getCustomMaskVersion
+      ? window.WatermarkEngine.getCustomMaskVersion()
+      : 0;
+    return `${state.fileName}_${state.width}x${state.height}_${state.options.preset}_cv${customVer}`;
+  }
+
+  function renderCurrentImage(forceRedetect = false) {
     if (state.mediaType !== "image" || !state.sourceImage) return;
     const w = state.width;
     const h = state.height;
 
-    if (el.originalCanvas.width !== w || el.originalCanvas.height !== h) {
+    const dimsChanged =
+      el.originalCanvas.width !== w ||
+      el.originalCanvas.height !== h ||
+      el.previewCanvas.width !== w ||
+      el.previewCanvas.height !== h;
+
+    if (dimsChanged) {
       el.originalCanvas.width = w;
       el.originalCanvas.height = h;
-    }
-    if (el.previewCanvas.width !== w || el.previewCanvas.height !== h) {
       el.previewCanvas.width = w;
       el.previewCanvas.height = h;
+      const origCtx = el.originalCanvas.getContext("2d");
+      origCtx.drawImage(state.sourceImage, 0, 0);
     }
-
-    const origCtx = el.originalCanvas.getContext("2d");
-    origCtx.drawImage(state.sourceImage, 0, 0);
 
     const prevCtx = el.previewCanvas.getContext("2d", { willReadFrequently: true });
     prevCtx.drawImage(state.sourceImage, 0, 0);
+
+    const cacheKey = buildImageDetectionKey();
+    if (forceRedetect || cacheKey !== state.imageCacheKey) {
+      state.imageDetectedRegions = null;
+      state.imageCacheKey = cacheKey;
+    }
 
     const imgOpts = { ...state.options };
     if (state.manualPickedGeo) {
       imgOpts.lockedGeometry = state.manualPickedGeo;
       imgOpts.isManualLock = true;
+    } else if (
+      state.options.preset === "auto" &&
+      Array.isArray(state.imageDetectedRegions) &&
+      state.imageDetectedRegions.length > 0
+    ) {
+      // Reuse auto-detected full-frame coordinates when adjusting sliders to avoid redundant scans
+      imgOpts.lockedRegions = state.imageDetectedRegions;
+      imgOpts.verifyLocked = false;
     }
 
     const geo = window.WatermarkEngine.removeWatermarkFromContext(prevCtx, w, h, imgOpts);
-    if (geo.detected) {
-      el.maskStatusDisplay.textContent = `${geo.width}×${geo.height} · ${Math.round(geo.detectedAlpha * 100)}% alpha`;
+
+    if (
+      state.options.preset === "auto" &&
+      !state.manualPickedGeo &&
+      !state.imageDetectedRegions &&
+      geo &&
+      Array.isArray(geo.regions) &&
+      geo.regions.length > 0
+    ) {
+      state.imageDetectedRegions = geo.regions.map((r) => ({
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+        baseSize: r.baseSize,
+        defaultMargin: r.defaultMargin || 0,
+        mask: r.mask,
+      }));
+    }
+
+    state.imageRenderDirty = false;
+    el.maskStatusDisplay.textContent = formatDetectionStatus(geo, false);
+
+    if (geo && geo.detected) {
       const ox = ((geo.x + geo.width / 2) / w) * 100;
       const oy = ((geo.y + geo.height / 2) / h) * 100;
       el.canvasFrame.style.transformOrigin = `${ox.toFixed(1)}% ${oy.toFixed(1)}%`;
     } else {
-      el.maskStatusDisplay.textContent = "No overlay detected";
-      el.canvasFrame.style.transformOrigin = "92% 92%";
+      el.canvasFrame.style.transformOrigin = "50% 50%";
     }
     updateReticle(geo);
   }
@@ -296,6 +404,12 @@
     const h = el.sourceVideo.videoHeight;
     if (!w || !h) return;
 
+    const curTime = el.sourceVideo.currentTime;
+    if (!forceRedetect && Math.abs(curTime - state.lastVideoTime) < 0.0005) {
+      return;
+    }
+    state.lastVideoTime = curTime;
+
     if (el.originalCanvas.width !== w || el.originalCanvas.height !== h) {
       el.originalCanvas.width = w;
       el.originalCanvas.height = h;
@@ -304,62 +418,46 @@
     const origCtx = el.originalCanvas.getContext("2d");
     origCtx.drawImage(el.sourceVideo, 0, 0, w, h);
 
-    const isAuto = state.options.preset === "auto";
-    state.videoFrameCounter++;
-    const hasLock = Boolean(state.videoDetectedGeo);
-    const allowRedetect = forceRedetect || hasLock || state.videoFrameCounter % 3 === 0;
+    if (!state.videoTracker) {
+      state.videoTracker = window.VideoEngine.createVideoTracker();
+    }
 
     const frameOpts = {
       ...state.options,
       singlePass: true,
-      verifyLocked: isAuto && !state.manualPickedGeo,
-      allowRedetect: !state.manualPickedGeo && allowRedetect,
     };
 
     if (state.manualPickedGeo) {
       frameOpts.lockedGeometry = state.manualPickedGeo;
       frameOpts.isManualLock = true;
-    } else if (state.videoDetectedGeo && isAuto) {
-      frameOpts.lockedGeometry = state.videoDetectedGeo;
     }
 
     const geo = window.VideoEngine.renderCleanVideoFrame(
       el.sourceVideo,
       el.previewCanvas,
-      frameOpts
+      frameOpts,
+      state.videoTracker,
+      forceRedetect
     );
+
     if (geo) {
+      el.maskStatusDisplay.textContent = formatDetectionStatus(geo, true);
       if (geo.detected) {
-        if (isAuto && !state.manualPickedGeo && (geo.zncc || 0) >= 0.52) {
-          state.videoDetectedGeo = {
-            x: geo.x,
-            y: geo.y,
-            width: geo.width,
-            height: geo.height,
-            baseSize: geo.baseSize,
-            defaultMargin: geo.defaultMargin,
-            mask: geo.mask,
-          };
-        }
-        el.maskStatusDisplay.textContent = `${geo.width}×${geo.height} · ${Math.round(geo.detectedAlpha * 100)}% alpha`;
         const ox = ((geo.x + geo.width / 2) / w) * 100;
         const oy = ((geo.y + geo.height / 2) / h) * 100;
         el.canvasFrame.style.transformOrigin = `${ox.toFixed(1)}% ${oy.toFixed(1)}%`;
-      } else {
-        if (geo.lockValid === false && allowRedetect) {
-          state.videoDetectedGeo = null;
-        }
-        el.maskStatusDisplay.textContent = "Clean frame (no overlay)";
       }
       updateReticle(geo);
     }
   }
 
-  function renderActiveMedia() {
+  function renderActiveMedia(forceRedetect = false) {
     if (state.mediaType === "image") {
-      renderCurrentImage();
+      state.imageRenderDirty = true;
+      renderCurrentImage(forceRedetect);
     } else if (state.mediaType === "video") {
-      renderCurrentVideoFrame();
+      state.lastVideoTime = -1;
+      renderCurrentVideoFrame(forceRedetect);
     }
   }
 
@@ -397,6 +495,8 @@
     const w = img.naturalWidth || img.width;
     const h = img.naturalHeight || img.height;
 
+    releaseSourceImageBuffer();
+
     const offscreen = document.createElement("canvas");
     offscreen.width = w;
     offscreen.height = h;
@@ -411,9 +511,12 @@
     resetAlignmentOptions(false);
     switchToEditor("image", fileName, w, h);
     state.viewMode = "split";
-    // Start split handle near the right corner so the watermark vs cleaned split is immediately visible
     state.splitPos = applyDemoWatermark ? 82 : 50;
-    renderCurrentImage();
+    // Ensure originalCanvas draws the newly loaded image even if dimensions match the previous file
+    el.originalCanvas.width = w;
+    el.originalCanvas.height = h;
+    el.originalCanvas.getContext("2d").drawImage(offscreen, 0, 0);
+    renderCurrentImage(true);
     syncComparisonUI();
   }
 
@@ -441,11 +544,16 @@
     showUploadError("");
     await window.WatermarkEngine.preloadMasks();
 
+    if (state.videoTracker) {
+      state.videoTracker.release();
+      state.videoTracker = null;
+    }
     if (state.sourceVideoUrl) {
       URL.revokeObjectURL(state.sourceVideoUrl);
     }
     const url = URL.createObjectURL(file);
     state.sourceVideoUrl = url;
+    state.lastVideoTime = -1;
 
     el.sourceVideo.src = url;
     el.sourceVideo.muted = false;
@@ -458,6 +566,7 @@
         showUploadError("Could not read video dimensions.");
         return;
       }
+      state.videoTracker = window.VideoEngine.createVideoTracker();
       resetAlignmentOptions(false);
       switchToEditor("video", file.name, w, h);
       state.viewMode = "split";
@@ -469,6 +578,7 @@
     };
 
     el.sourceVideo.onseeked = () => {
+      state.lastVideoTime = -1;
       renderCurrentVideoFrame(true);
     };
 
@@ -496,7 +606,6 @@
       loadImageFromElement(img, "coastal_pavilion_demo.png", true);
     };
     img.onerror = () => {
-      // Synthesize a clean gradient fallback scene if demo image fails to load
       const fallback = document.createElement("canvas");
       fallback.width = 1600;
       fallback.height = 900;
@@ -513,7 +622,10 @@
   }
 
   function resetAlignmentOptions(rerender = true) {
-    state.videoDetectedGeo = null;
+    if (state.videoTracker) {
+      state.videoTracker.reset();
+    }
+    state.imageDetectedRegions = null;
     state.manualPickedGeo = null;
     state.options = {
       preset: "auto",
@@ -540,7 +652,7 @@
     });
 
     if (rerender) {
-      renderActiveMedia();
+      renderActiveMedia(true);
     }
   }
 
@@ -562,7 +674,9 @@
     if (!window.QuotaGate.canExportAndConsume()) return;
 
     if (state.mediaType !== "image" || !state.sourceImage) return;
-    renderCurrentImage();
+    if (state.imageRenderDirty) {
+      renderCurrentImage(false);
+    }
 
     const mime = el.exportFormatSelect.value || "image/png";
     const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png";
@@ -592,30 +706,28 @@
     if (state.mediaType !== "video" || !state.sourceVideoUrl) return;
     if (state.activeVideoExport) return;
 
-    // Pause live preview playback while exporting
     el.sourceVideo.pause();
     syncVideoPlayIcon();
 
     const format = el.exportFormatSelect.value || "webm";
     const baseName = stripExtension(state.fileName);
+    const trackedRegions = state.videoTracker ? state.videoTracker.getLockedRegions() : [];
 
     el.exportVideoBtn.disabled = true;
     el.videoProgressPanel.hidden = false;
     el.videoProgressFill.style.width = "0%";
     el.videoProgressPct.textContent = "0%";
     el.videoProgressLabel.textContent = "Removing watermark frame by frame...";
-    el.videoEngineHint.textContent = window.VideoEngine.supportsWebCodecs()
-      ? "WebCodecs accelerated local pipeline"
-      : "Canvas stream local pipeline";
+    el.videoEngineHint.textContent = "Canvas stream + MediaRecorder local encoding (audio re-encoded)";
 
     const job = window.VideoEngine.exportCleanVideo(
       state.sourceVideoUrl,
       {
         ...state.options,
-        lockedGeometry: state.manualPickedGeo
-          ? state.manualPickedGeo
-          : state.options.preset === "auto"
-            ? state.videoDetectedGeo
+        lockedGeometry: state.manualPickedGeo || null,
+        lockedRegions:
+          !state.manualPickedGeo && state.options.preset === "auto" && trackedRegions.length > 0
+            ? trackedRegions
             : null,
         isManualLock: Boolean(state.manualPickedGeo),
         videoFormat: format,
@@ -664,7 +776,7 @@
     if (state.videoRafId) cancelAnimationFrame(state.videoRafId);
     const tick = () => {
       if (state.mediaType !== "video") return;
-      renderCurrentVideoFrame();
+      renderCurrentVideoFrame(false);
       const dur = el.sourceVideo.duration || 1;
       const cur = el.sourceVideo.currentTime || 0;
       el.videoScrubber.value = String((cur / dur) * 100);
@@ -870,12 +982,14 @@
       btn.addEventListener("click", () => {
         if (btn.disabled) return;
         state.options.preset = btn.dataset.maskPreset;
-        state.videoDetectedGeo = null;
+        state.manualPickedGeo = null;
+        state.imageDetectedRegions = null;
+        if (state.videoTracker) state.videoTracker.reset();
         el.presetButtons.forEach((b) =>
           b.classList.toggle("is-active", b.dataset.maskPreset === state.options.preset)
         );
         flashReticleBriefly();
-        renderActiveMedia();
+        renderActiveMedia(true);
       });
     });
 
@@ -887,11 +1001,14 @@
         await window.WatermarkEngine.loadCustomMaskFile(file);
         el.presetCustomBtn.disabled = false;
         state.options.preset = "custom";
+        state.manualPickedGeo = null;
+        state.imageDetectedRegions = null;
+        if (state.videoTracker) state.videoTracker.reset();
         el.presetButtons.forEach((b) =>
           b.classList.toggle("is-active", b.dataset.maskPreset === "custom")
         );
         flashReticleBriefly();
-        renderActiveMedia();
+        renderActiveMedia(true);
         showToast(`Loaded custom mask: ${file.name}`);
       } catch (err) {
         showToast(err.message || "Could not load custom mask.");
