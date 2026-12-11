@@ -843,34 +843,47 @@ async function runInteractiveAndStressTests() {
     };
   }
 
-  // --- Test E: Unsupported Browser Fallback + Mid-Frame Worker Crash Recovery ---
+  // --- Test E: Unsupported Browser Fallback + Non-Blocking Playback + Crash Respawn Recovery ---
   {
     const target = { x: 48, y: 42, size: 48, alpha: 0.42 };
     const wm = compositeWatermark(bgA, w, h, [target]);
-    const video = { videoWidth: w, videoHeight: h, readyState: 4, currentTime: 0, _data: wm };
+    const pausedVideo = { videoWidth: w, videoHeight: h, readyState: 4, paused: true, ended: false, currentTime: 0, _data: wm };
+    const playingVideo = { videoWidth: w, videoHeight: h, readyState: 4, paused: false, ended: false, currentTime: 0.1, _data: wm };
 
-    // E1: Explicit fallback (no Worker/OffscreenCanvas)
+    // E1: Explicit fallback (paused frame restores; active playback never blocks main thread)
     let fallbackRes = null;
     let fallbackPixels = null;
+    let degradedPlayingRes = null;
     const schedFallback = VEngine.createVideoPreviewScheduler({
       forceFallback: true,
       onResult: (r) => {
-        fallbackRes = r;
-        if (r.fallbackCanvas) fallbackPixels = new Uint8ClampedArray(r.fallbackCanvas._data);
+        if (r.status === "preview_degraded") {
+          degradedPlayingRes = r;
+        } else {
+          fallbackRes = r;
+          if (r.fallbackCanvas) fallbackPixels = new Uint8ClampedArray(r.fallbackCanvas._data);
+        }
       },
     });
-    schedFallback.submitFrame(video, { preset: "auto" }, null, true, 0);
+    schedFallback.submitFrame(pausedVideo, { preset: "auto" }, null, true, 0);
     await waitForCondition(() => fallbackRes !== null, 5000);
+    const tPlay0 = performance.now();
+    schedFallback.submitFrame(playingVideo, { preset: "auto" }, null, false, 0.1);
+    const playSubmitMs = performance.now() - tPlay0;
+    await waitForCondition(() => degradedPlayingRes !== null, 2000);
     const fbQuality = fallbackPixels
       ? measureRegionPSNR(fallbackPixels, bgA, w, h, target)
       : { mae: 999, psnr: 0 };
     const fbMode = schedFallback.getStats().mode;
     schedFallback.dispose();
 
-    // E2: Runtime worker crash mid-frame -> automatic recovery into fallback
+    // E2: Runtime worker crashes mid-frame -> automatic respawn recovery, then safe fallback after maxWorkerRestarts
+    let spawnCount = 0;
     let crashRecoveredRes = null;
     const schedCrash = VEngine.createVideoPreviewScheduler({
+      maxWorkerRestarts: 2,
       customWorkerFactory: () => {
+        spawnCount++;
         const fakeWorker = {
           onmessage: null,
           onerror: null,
@@ -879,7 +892,7 @@ async function runInteractiveAndStressTests() {
               setTimeout(() => fakeWorker.onmessage && fakeWorker.onmessage({ data: { type: "ready" } }), 5);
             } else if (msg.type === "processFrame") {
               if (msg.bitmap && msg.bitmap.close) msg.bitmap.close();
-              // Simulate unexpected worker crash mid-frame!
+              // Simulate repeated worker crashes until fallback kicks in
               setTimeout(() => fakeWorker.onerror && fakeWorker.onerror(new Error("Simulated crash")), 10);
             }
           },
@@ -894,9 +907,9 @@ async function runInteractiveAndStressTests() {
       },
     });
     await sleep(20);
-    schedCrash.submitFrame(video, { preset: "auto" }, null, true, 0);
+    schedCrash.submitFrame(pausedVideo, { preset: "auto" }, null, true, 0);
     await waitForCondition(() => crashRecoveredRes !== null, 5000);
-    const crashMode = schedCrash.getStats().mode;
+    const crashStats = schedCrash.getStats();
     schedCrash.dispose();
 
     results.fallbackAndCrashRecovery = {
@@ -904,11 +917,17 @@ async function runInteractiveAndStressTests() {
         fbMode === "fallback" &&
         Boolean(fallbackRes && fallbackRes.restored) &&
         fbQuality.psnr >= 35 &&
-        crashMode === "fallback" &&
+        Boolean(degradedPlayingRes && degradedPlayingRes.status === "preview_degraded") &&
+        playSubmitMs < 10 &&
+        crashStats.workerRestarts === 2 &&
+        spawnCount === 3 &&
+        crashStats.mode === "fallback" &&
         Boolean(crashRecoveredRes && crashRecoveredRes.restored),
       fallbackMode: fbMode,
       fallbackPsnr: Number(fbQuality.psnr.toFixed(1)),
-      crashRecoveredMode: crashMode,
+      activePlaybackDegradedNonBlocking: Boolean(degradedPlayingRes && playSubmitMs < 10),
+      workerRestartsBeforeFallback: crashStats.workerRestarts,
+      crashRecoveredMode: crashStats.mode,
       crashRecoveredRestored: Boolean(crashRecoveredRes && crashRecoveredRes.restored),
     };
   }

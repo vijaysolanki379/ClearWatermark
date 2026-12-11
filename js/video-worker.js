@@ -10,7 +10,7 @@
 (function () {
   "use strict";
 
-  importScripts("./watermark-engine.js?v=7", "./video-engine.js?v=7");
+  importScripts("./watermark-engine.js?v=8", "./video-engine.js?v=8");
 
   let workCanvas = null;
   let workCtx = null;
@@ -44,6 +44,16 @@
       tracker.setPeriodicFullScanInterval(periodicInterval);
     }
     return tracker;
+  }
+
+  function closeFrameSource(src) {
+    if (src && typeof src.close === "function") {
+      try {
+        src.close();
+      } catch {
+        // already closed
+      }
+    }
   }
 
   function stripRegions(regions) {
@@ -147,7 +157,7 @@
       // Immediately discard obsolete session frames without wasting CPU,
       // and notify scheduler so inFlight state never wedges.
       if (sessionId < activeSessionId) {
-        if (bitmap && typeof bitmap.close === "function") bitmap.close();
+        closeFrameSource(bitmap);
         self.postMessage({ type: "frameDiscarded", sessionId, seq });
         return;
       }
@@ -164,11 +174,17 @@
 
         const ctx = ensureWorkCanvas(width, height);
         ctx.drawImage(bitmap, 0, 0, width, height);
+      } catch (err) {
+        self.postMessage({
+          type: "frameError",
+          sessionId,
+          seq,
+          error: err && err.message ? err.message : "Failed to copy frame onto OffscreenCanvas",
+        });
+        return;
       } finally {
-        // Always release input ImageBitmap immediately after copying onto OffscreenCanvas
-        if (bitmap && typeof bitmap.close === "function") {
-          bitmap.close();
-        }
+        // Always release input ImageBitmap / VideoFrame immediately after copying
+        closeFrameSource(bitmap);
       }
 
       try {

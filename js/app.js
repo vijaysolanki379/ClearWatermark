@@ -13,7 +13,10 @@
     mediaType: null, // "image" | "video"
     fileName: "",
     sourceImage: null, // HTMLCanvasElement holding original image pixels
+    sourceVideoFile: null,
     sourceVideoUrl: null,
+    exportCapabilities: null,
+    capabilityProbeSeq: 0,
     width: 0,
     height: 0,
     viewMode: "split", // "split" | "clean" | "original"
@@ -158,6 +161,9 @@
         ? [geo]
         : [];
 
+    if (geo.status === "preview_degraded") {
+      return "Live preview paused (export cleans all frames)";
+    }
     if (geo.status === "skipped_low_confidence" && restoredRegions.length === 0) {
       return "Restoration skipped (low confidence)";
     }
@@ -184,12 +190,43 @@
     return `Watermark detected · ${dimLabel} · ${alphaPct}% alpha`;
   }
 
-  function populateFormatSelect(mediaType) {
+  function formatCodecBadge(codec) {
+    const map = {
+      avc: "H.264",
+      hevc: "H.265",
+      vp9: "VP9",
+      vp8: "VP8",
+      av1: "AV1",
+    };
+    return map[codec] || (codec ? String(codec).toUpperCase() : "");
+  }
+
+  function populateFormatSelect(mediaType, caps = null) {
+    const prevValue = el.exportFormatSelect.value;
     el.exportFormatSelect.innerHTML = "";
     if (mediaType === "video") {
+      const mp4Cap = caps && caps.mp4 ? caps.mp4 : null;
+      const webmCap = caps && caps.webm ? caps.webm : null;
+
+      const mp4Label = !mp4Cap
+        ? "MP4 (Checking support...)"
+        : mp4Cap.supported
+          ? mp4Cap.engine === "webcodecs-mediabunny"
+            ? `MP4 (${formatCodecBadge(mp4Cap.videoCodec)} · WebCodecs)`
+            : "MP4 (MediaRecorder Fallback)"
+          : "MP4 (Unsupported — use WebM)";
+
+      const webmLabel = !webmCap
+        ? "WebM (Checking support...)"
+        : webmCap.supported
+          ? webmCap.engine === "webcodecs-mediabunny"
+            ? `WebM (${formatCodecBadge(webmCap.videoCodec)} · WebCodecs)`
+            : "WebM (MediaRecorder Fallback)"
+          : "WebM (Unsupported)";
+
       const formats = [
-        { value: "webm", label: "WebM (VP9 High Quality)" },
-        { value: "mp4", label: "MP4 (H.264 if supported)" },
+        { value: "mp4", label: mp4Label },
+        { value: "webm", label: webmLabel },
       ];
       formats.forEach((f) => {
         const opt = document.createElement("option");
@@ -197,6 +234,18 @@
         opt.textContent = f.label;
         el.exportFormatSelect.appendChild(opt);
       });
+
+      if (caps) {
+        if (prevValue === "mp4" && mp4Cap && mp4Cap.supported) {
+          el.exportFormatSelect.value = "mp4";
+        } else if (prevValue === "webm" && webmCap && webmCap.supported) {
+          el.exportFormatSelect.value = "webm";
+        } else if (mp4Cap && mp4Cap.supported) {
+          el.exportFormatSelect.value = "mp4";
+        } else if (webmCap && webmCap.supported) {
+          el.exportFormatSelect.value = "webm";
+        }
+      }
     } else {
       const formats = [
         { value: "image/png", label: "PNG (Lossless)" },
@@ -289,6 +338,9 @@
       URL.revokeObjectURL(state.sourceVideoUrl);
       state.sourceVideoUrl = null;
     }
+    state.sourceVideoFile = null;
+    state.exportCapabilities = null;
+    state.capabilityProbeSeq++;
 
     releaseSourceImageBuffer();
     el.originalCanvas.width = 0;
@@ -474,6 +526,17 @@
     if (!state.videoPreview) {
       state.videoPreview = window.VideoEngine.createVideoPreviewScheduler({
         onResult: handleVideoPreviewResult,
+        onStatusChange: (statusInfo) => {
+          if (state.mediaType !== "video" || !statusInfo) return;
+          if (statusInfo.mode === "recovering") {
+            el.maskStatusDisplay.textContent = "Recovering preview worker...";
+          } else if (statusInfo.mode === "fallback") {
+            el.maskStatusDisplay.textContent = "Live preview paused (export cleans all frames)";
+            if (statusInfo.reason) {
+              showToast(statusInfo.reason);
+            }
+          }
+        },
       });
     }
     return state.videoPreview;
@@ -630,7 +693,10 @@
       URL.revokeObjectURL(state.sourceVideoUrl);
     }
     const url = URL.createObjectURL(file);
+    state.sourceVideoFile = file;
     state.sourceVideoUrl = url;
+    state.exportCapabilities = null;
+    const probeSeq = ++state.capabilityProbeSeq;
     state.lastVideoTime = -1;
     state.lastPreviewRestored = false;
     state.previewHasPainted = false;
@@ -655,6 +721,16 @@
       el.videoTimeDisplay.textContent = `00:00 / ${formatTime(el.sourceVideo.duration)}`;
       el.videoScrubber.value = "0";
       el.sourceVideo.currentTime = Math.min(0.05, el.sourceVideo.duration || 0);
+
+      if (typeof window.VideoEngine.getExportCapabilities === "function") {
+        window.VideoEngine.getExportCapabilities(w, h, 12_000_000)
+          .then((caps) => {
+            if (probeSeq !== state.capabilityProbeSeq || state.mediaType !== "video") return;
+            state.exportCapabilities = caps;
+            populateFormatSelect("video", caps);
+          })
+          .catch(() => {});
+      }
     };
 
     el.sourceVideo.onseeked = () => {
@@ -798,18 +874,48 @@
   }
 
   // --------------------------------------------------------------------------
-  // Video Export Click Handler (QuotaGate protected)
+  // Video Export Click Handler (QuotaGate protected, strict MP4/WebM + validation)
   // --------------------------------------------------------------------------
-  function handleVideoExport() {
-    if (!window.QuotaGate.canExportAndConsume()) return;
-
-    if (state.mediaType !== "video" || !state.sourceVideoUrl) return;
+  async function handleVideoExport() {
+    if (state.mediaType !== "video" || (!state.sourceVideoFile && !state.sourceVideoUrl)) return;
     if (state.activeVideoExport) return;
+
+    const format = el.exportFormatSelect.value === "mp4" ? "mp4" : "webm";
+
+    // Probe & verify real browser support BEFORE consuming quota or starting export
+    let caps = state.exportCapabilities;
+    if (!caps && typeof window.VideoEngine.getExportCapabilities === "function") {
+      el.exportVideoBtn.disabled = true;
+      try {
+        caps = await window.VideoEngine.getExportCapabilities(state.width, state.height, 12_000_000);
+        if (state.mediaType === "video") {
+          state.exportCapabilities = caps;
+          populateFormatSelect("video", caps);
+          el.exportFormatSelect.value = format;
+        }
+      } catch {
+        caps = null;
+      } finally {
+        el.exportVideoBtn.disabled = false;
+      }
+    }
+
+    const formatCap = caps ? caps[format] : null;
+    if (formatCap && !formatCap.supported) {
+      if (format === "mp4" && caps && caps.webm && caps.webm.supported) {
+        showToast("MP4 export is not supported in this browser. Switch format to WebM to export.");
+      } else {
+        showToast(formatCap.reason || `${format.toUpperCase()} export is not supported in this browser.`);
+      }
+      el.exportFormatSelect.focus();
+      return;
+    }
+
+    if (!window.QuotaGate.canExportAndConsume()) return;
 
     el.sourceVideo.pause();
     syncVideoPlayIcon();
 
-    const format = el.exportFormatSelect.value || "webm";
     const baseName = stripExtension(state.fileName);
     const trackedRegions = state.videoPreview ? state.videoPreview.getLockedRegions() : [];
 
@@ -817,11 +923,17 @@
     el.videoProgressPanel.hidden = false;
     el.videoProgressFill.style.width = "0%";
     el.videoProgressPct.textContent = "0%";
-    el.videoProgressLabel.textContent = "Removing watermark frame by frame...";
-    el.videoEngineHint.textContent = "Canvas stream + MediaRecorder local encoding (audio re-encoded)";
+    el.videoProgressLabel.textContent = "Preparing source video...";
+    el.videoEngineHint.textContent =
+      formatCap && formatCap.engine === "mediarecorder-fallback"
+        ? `${format.toUpperCase()} compatibility fallback (MediaRecorder)`
+        : `Off-main-thread WebCodecs ${format.toUpperCase()} frame-by-frame export`;
 
     const job = window.VideoEngine.exportCleanVideo(
-      state.sourceVideoUrl,
+      {
+        file: state.sourceVideoFile,
+        sourceUrl: state.sourceVideoUrl,
+      },
       {
         ...state.options,
         lockedGeometry: state.manualPickedGeo || null,
@@ -832,12 +944,26 @@
         isManualLock: Boolean(state.manualPickedGeo),
         videoFormat: format,
         videoBitrate: 12_000_000,
+        forceMediaRecorderFallback: Boolean(
+          formatCap && formatCap.engine === "mediarecorder-fallback"
+        ),
       },
       {
-        onProgress: (pct, cur, total) => {
-          el.videoProgressFill.style.width = `${pct}%`;
-          el.videoProgressPct.textContent = `${pct}%`;
-          el.videoProgressLabel.textContent = `Processing ${formatTime(cur)} / ${formatTime(total)}`;
+        onStage: (info) => {
+          const safePct =
+            info.stage === "download_ready" ? 100 : Math.min(99, Math.max(0, info.pct || 0));
+          el.videoProgressFill.style.width = `${safePct}%`;
+          el.videoProgressPct.textContent = `${safePct}%`;
+
+          if (info.label) {
+            el.videoProgressLabel.textContent = info.label;
+          } else if (info.duration > 0) {
+            el.videoProgressLabel.textContent = `Processing ${formatTime(info.processedTime || 0)} / ${formatTime(info.duration)}`;
+          }
+
+          if (info.detail) {
+            el.videoEngineHint.textContent = info.detail;
+          }
         },
       }
     );
@@ -845,15 +971,17 @@
     state.activeVideoExport = job;
 
     job.promise
-      .then(({ blob, extension }) => {
-        triggerBlobDownload(blob, `${baseName}_clean.${extension}`);
-        showToast(`Exported ${baseName}_clean.${extension}`);
+      .then((result) => {
+        const ext = result.extension === "mp4" ? "mp4" : "webm";
+        triggerBlobDownload(result.blob, `${baseName}_clean.${ext}`);
+        const codecLabel = result.videoCodec ? ` (${formatCodecBadge(result.videoCodec)})` : "";
+        showToast(`Exported validated ${ext.toUpperCase()}${codecLabel}: ${baseName}_clean.${ext}`);
       })
       .catch((err) => {
-        if (err && err.message !== "Export cancelled.") {
-          showToast(err.message || "Video export failed.");
-        } else {
+        if (err && (err.code === "EXPORT_CANCELLED" || err.message === "Export cancelled.")) {
           showToast("Video export cancelled.");
+        } else {
+          showToast((err && err.message) || "Video export failed.");
         }
       })
       .finally(() => {
